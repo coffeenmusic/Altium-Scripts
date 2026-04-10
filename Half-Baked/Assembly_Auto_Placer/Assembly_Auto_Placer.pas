@@ -41,10 +41,10 @@ Begin
     //Client.SendMessage('PCB:Deselect', 'Scope=All' , 255, Client.CurrentView); // Zoom to selected
 
     Rect := TStringList.Create;
-    Rect.Add(xMin);
-    Rect.Add(xMax);
-    Rect.Add(yMin);
-    Rect.Add(yMax);
+    Rect.Add(FloatToStr(xMin));
+    Rect.Add(FloatToStr(xMax));
+    Rect.Add(FloatToStr(yMin));
+    Rect.Add(FloatToStr(yMax));
     result := Rect;
 End;
 
@@ -133,10 +133,10 @@ Begin
             Begin
                 //Rect := Cmp.BoundingRectangleNoNameComment;
                 Rect := GetAssemblyBoundingRectangle(Cmp);
-                l := Rect.Get(0);
-                r := Rect.Get(1);
-                b := Rect.Get(2);
-                t := Rect.Get(3);
+                l := StrToFloat(Rect.Get(0));
+                r := StrToFloat(Rect.Get(1));
+                b := StrToFloat(Rect.Get(2));
+                t := StrToFloat(Rect.Get(3));
                 cx := l + (r - l)/2; // Center X
                 cy := b + (t - b)/2; // Center Y
                 AspectRatio := (r - l)/(t - b);
