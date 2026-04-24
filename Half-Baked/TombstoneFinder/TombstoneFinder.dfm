@@ -32,9 +32,16 @@ object FormTombstone: TFormTombstone
   object lblHint: TLabel
     Left = 8
     Top = 472
-    Width = 250
+    Width = 190
     Height = 13
-    Caption = 'Double-click a row to jump to component.'
+    Caption = 'Double-click a row to zoom.'
+  end
+  object lblSeconds: TLabel
+    Left = 240
+    Top = 472
+    Width = 16
+    Height = 13
+    Caption = 'sec'
   end
   object cbLayer: TComboBox
     Left = 48
@@ -67,6 +74,23 @@ object FormTombstone: TFormTombstone
     TabOrder = 2
     OnDblClick = StringGridDblClick
   end
+  object txtHideSeconds: TEdit
+    Left = 205
+    Top = 469
+    Width = 30
+    Height = 21
+    TabOrder = 3
+    Text = '10'
+  end
+  object btnHide: TButton
+    Left = 262
+    Top = 468
+    Width = 65
+    Height = 25
+    Caption = 'Hide'
+    TabOrder = 4
+    OnClick = btnHideClick
+  end
   object btnClose: TButton
     Left = 337
     Top = 468
@@ -74,7 +98,7 @@ object FormTombstone: TFormTombstone
     Height = 25
     Cancel = True
     Caption = 'Close'
-    TabOrder = 3
+    TabOrder = 5
     OnClick = btnCloseClick
   end
 end

@@ -2,16 +2,20 @@ Interface
 
 Type
   TFormTombstone = class(TForm)
-    StringGrid    : TStringGrid;
-    btnClose      : TButton;
-    btnRun        : TButton;
-    cbLayer       : TComboBox;
-    lblLayer      : TLabel;
-    lblInfo       : TLabel;
-    lblHint       : TLabel;
+    StringGrid     : TStringGrid;
+    btnClose       : TButton;
+    btnRun         : TButton;
+    btnHide        : TButton;
+    cbLayer        : TComboBox;
+    txtHideSeconds : TEdit;
+    lblLayer       : TLabel;
+    lblInfo        : TLabel;
+    lblHint        : TLabel;
+    lblSeconds     : TLabel;
     procedure StringGridDblClick(Sender: TObject);
     procedure btnCloseClick(Sender: TObject);
     procedure btnRunClick(Sender: TObject);
+    procedure btnHideClick(Sender: TObject);
   End;
 
 Var
@@ -19,6 +23,7 @@ Var
     GlbBoard       : IPCB_Board;
     GlbZoomRow     : Integer;
     GlbPrevDes     : String;
+    GlbHideSeconds : Integer;
 
 Implementation
 
@@ -424,6 +429,16 @@ end;
 {..............................................................................}
 
 {..............................................................................}
+procedure TFormTombstone.btnHideClick(Sender: TObject);
+begin
+    GlbHideSeconds := StrToIntDef(txtHideSeconds.Text, 10);
+    If GlbHideSeconds < 1 Then GlbHideSeconds := 1;
+    Self.Position := poDesigned;
+    Self.ModalResult := 101;
+end;
+{..............................................................................}
+
+{..............................................................................}
 procedure TFormTombstone.btnRunClick(Sender: TObject);
 var
     TargetLayer : Integer;
@@ -446,6 +461,7 @@ Procedure RunFindTombstones;
 Var
     mr  : Integer;
     Des : TPCBString;
+    i   : Integer;
 Begin
     GlbBoard := PCBServer.GetCurrentPCBBoard;
     If GlbBoard = Nil Then Exit;
@@ -478,8 +494,16 @@ Begin
             Des := StringGrid.Cells[0, GlbZoomRow];
             ZoomToComponent(Des, 0);
             GlbPrevDes := Des;
+        End
+        Else If mr = 101 Then
+        Begin
+            For i := 0 To GlbHideSeconds * 10 - 1 Do
+            Begin
+                Sleep(100);
+                Application.ProcessMessages;
+            End;
         End;
-    Until mr <> 100;
+    Until (mr <> 100) and (mr <> 101);
 
     If GlbPrevDes <> '' Then SetComponentSelected(GlbPrevDes, False, 0);
 End;
