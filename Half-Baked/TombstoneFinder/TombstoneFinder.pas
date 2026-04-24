@@ -1,4 +1,27 @@
-// Check if two layers are the on the same side of the board. Handle different layer names.
+Interface
+
+Type
+  TFormTombstone = class(TForm)
+    StringGrid    : TStringGrid;
+    btnClose      : TButton;
+    btnRun        : TButton;
+    cbLayer       : TComboBox;
+    lblLayer      : TLabel;
+    lblInfo       : TLabel;
+    lblHint       : TLabel;
+    procedure StringGridDblClick(Sender: TObject);
+    procedure btnCloseClick(Sender: TObject);
+    procedure btnRunClick(Sender: TObject);
+  End;
+
+Var
+    FormTombstone  : TFormTombstone;
+    GlbBoard       : IPCB_Board;
+    GlbZoomRow     : Integer;
+    GlbPrevDes     : String;
+
+Implementation
+
 function Is_Same_Side(Obj1: IPCB_ObjectClass, Obj2: IPCB_ObjectClass): Boolean;
 var
    Layer1, Layer2 : Integer;
@@ -7,23 +30,20 @@ begin
     if Obj1.ObjectId = eComponentBodyObject then Layer1 := Obj1.Component.Layer;
     if Obj2.ObjectId = eComponentBodyObject then Layer2 := Obj2.Component.Layer;
 
-    // Top Layer
     if (Layer1 = eTopLayer) or (Layer1 = eTopOverlay) then
     begin
         if (Layer2 <> eBottomLayer) and (Layer2 <> eBottomOverlay) then
         begin
-              result := True; Exit; // return True
+              result := True; Exit;
         end;
     end
-    // Bottom Layer
     else if (Layer1 = eBottomLayer) or (Layer1 = eBottomOverlay) then
     begin
          if (Layer2 <> eTopLayer) and (Layer2 <> eTopOverlay) then
          begin
-              result := True; Exit; // return True
+              result := True; Exit;
          end;
     end
-    // Multi Layer
     else if (Layer1 = eMultiLayer) or (Layer2 = eMultiLayer) then
     begin
          result := True; Exit;
@@ -32,7 +52,6 @@ begin
     result := False;
 end;
 
-// May want different Bounding Rectangles depending on the object
 function Get_Obj_Rect(Obj: IPCB_ObjectClass): TCoordRect;
 var
     Rect    : TCoordRect;
@@ -45,7 +64,6 @@ begin
     end
     else if ObjID = eComponentObject then
     begin
-        //Rect := Obj.BoundingRectangleNoNameComment;
         Rect := Obj.BoundingRectangleNoNameCommentForSignals;
     end
     else
@@ -70,7 +88,7 @@ begin
     then
     begin
          result := True;
-         Exit; // return
+         Exit;
     end;
 
     result := False;
@@ -83,16 +101,14 @@ var
     x, x2, y, y2, dx, dy : Integer;
     InPad1, InPad2 : Boolean;
 begin
-    // Continue if Layers Dont Match
     if not Is_Same_Side(Pad, Track) then
     begin
          result := False;
-         Exit; // Continue
+         Exit;
     end;
 
     Rect := Get_Obj_Rect(Pad);
 
-    // Get Bounding Area For Both Objects
     L := Rect.Left;
     R := Rect.Right;
     T := Rect.Top;
@@ -112,7 +128,6 @@ begin
         result := True;
         Exit;
     end;
-    // Handle case where lines aren't straight through
     result := False;
 end;
 
@@ -133,7 +148,7 @@ begin
     RectB := Rect.Bottom;
 
     Iterator := Board.SpatialIterator_Create;
-    Iterator.AddFilter_ObjectSet(MkSet(eTrackObject)); // TODO: Handle Arcs eArcObject
+    Iterator.AddFilter_ObjectSet(MkSet(eTrackObject));
     Iterator.AddFilter_LayerSet(MkSet(eTopLayer, eBottomLayer));
     Iterator.AddFilter_Area(RectL, RectB, RectR, RectT);
 
@@ -149,162 +164,6 @@ begin
         Track := Iterator.NextPCBObject;
     End;
     Board.SpatialIterator_Destroy(Iterator);
-
-    result := Width;
-end;
-
-function PolyOverPadWidth(Board: IPCB_Board, Pad: IPCB_Pad): Integer;
-var
-    PolyIterator  : IPCB_BoardIterator;
-    Poly          : IPCB_Polygon;
-    PolyGroupIter : IPCB_GroupIterator;
-    PolyPrimitive : IPCB_Object;
-    Region        : IPCB_Region;
-    Rect          : TCoordRect;
-    RectL,RectR,RectB,RectT : TCoord;
-    Width : Integer;
-    PadCx, PadCy : TCoord;
-    ThermalWidth : Integer;
-    i, j : Integer;
-    HoleContour : IPCB_Contour;
-    MainContour : IPCB_Contour;
-    MinX, MaxX, MinY, MaxY : TCoord;
-    HoleCx, HoleCy : TCoord;
-    NumSpokes : Integer;
-    EstimatedSpokeWidth : Integer;
-begin
-    Rect := Get_Obj_Rect(Pad);
-    RectL := Rect.Left;
-    RectR := Rect.Right;
-    RectT := Rect.Top;
-    RectB := Rect.Bottom;
-
-    // Get pad center for distance calculations
-    PadCx := (RectL + RectR) div 2;
-    PadCy := (RectT + RectB) div 2;
-
-    // Use board iterator to find all polygons
-    PolyIterator := Board.BoardIterator_Create;
-    PolyIterator.AddFilter_ObjectSet(MkSet(ePolyObject));
-    PolyIterator.AddFilter_LayerSet(MkSet(eTopLayer, eBottomLayer));
-    PolyIterator.AddFilter_Method(eProcessAll);
-
-    Width := 0;
-    Poly := PolyIterator.FirstPCBObject;
-    While Poly <> NIL Do
-    Begin
-        // Check if polygon is on same layer and net as pad
-        // This is the primary check - if they're on same net, thermal relief would apply
-        If (Poly.Layer = Pad.Layer) and (Poly.Net = Pad.Net) Then
-        Begin
-            ThermalWidth := 0;
-
-            // For solid polygons, get the Region object and analyze it
-            If Poly.PolyHatchStyle = ePolySolid Then
-            Begin
-                // Create group iterator to access polygon's Region primitives
-                PolyGroupIter := Poly.GroupIterator_Create;
-                PolyGroupIter.AddFilter_ObjectSet(MkSet(eRegionObject));
-
-                PolyPrimitive := PolyGroupIter.FirstPCBObject;
-                While PolyPrimitive <> NIL Do
-                Begin
-                    If PolyPrimitive.ObjectId = eRegionObject Then
-                    Begin
-                        Region := PolyPrimitive;
-
-                        // Check each hole in the region to see if it's around our pad
-                        // Thermal reliefs create holes around pads with narrow bridges
-                        For i := 0 To Region.HoleCount - 1 Do
-                        Begin
-                            HoleContour := Region.Holes[i];
-
-                            // Calculate bounding box of the hole manually
-                            If HoleContour.Count > 0 Then
-                            Begin
-                                MinX := HoleContour.x[0];
-                                MaxX := HoleContour.x[0];
-                                MinY := HoleContour.y[0];
-                                MaxY := HoleContour.y[0];
-
-                                For j := 1 To HoleContour.Count - 1 Do
-                                Begin
-                                    If HoleContour.x[j] < MinX Then MinX := HoleContour.x[j];
-                                    If HoleContour.x[j] > MaxX Then MaxX := HoleContour.x[j];
-                                    If HoleContour.y[j] < MinY Then MinY := HoleContour.y[j];
-                                    If HoleContour.y[j] > MaxY Then MaxY := HoleContour.y[j];
-                                End;
-
-                                // Calculate hole center
-                                HoleCx := (MinX + MaxX) div 2;
-                                HoleCy := (MinY + MaxY) div 2;
-
-                                // Check if this hole is centered around our pad
-                                // Allow some tolerance for the hole to be slightly offset
-                                If (Abs(HoleCx - PadCx) < MilsToCoord(20)) and
-                                   (Abs(HoleCy - PadCy) < MilsToCoord(20)) Then
-                                Begin
-                                    // This hole is likely a thermal relief around our pad
-                                    // The thermal spokes are the copper that remains between the hole and pad
-
-                                    // Use polygon's relief conductor width if available
-                                    If Poly.ReliefConductorWidth > 0 Then
-                                    Begin
-                                        // Polygon has defined relief conductor width
-                                        NumSpokes := Poly.ReliefEntries;
-                                        If NumSpokes <= 0 Then NumSpokes := 4; // Default to 4 spokes
-                                        ThermalWidth := CoordToMils(Poly.ReliefConductorWidth) * NumSpokes;
-                                    End
-                                    Else
-                                    Begin
-                                        // Estimate based on typical thermal patterns
-                                        // Usually 4 spokes of about 10-20 mils each for small components
-                                        ThermalWidth := 40; // Conservative estimate: 4 spokes × 10 mils
-                                    End;
-
-                                    Break; // Found the thermal relief hole for this pad
-                                End;
-                            End;
-                        End;
-                    End;
-
-                    PolyPrimitive := PolyGroupIter.NextPCBObject;
-                End;
-
-                Poly.GroupIterator_Destroy(PolyGroupIter);
-            End
-            // For hatched polygons, the tracks ARE the copper pattern
-            Else If (Poly.PolyHatchStyle <> ePolyNoHatch) Then
-            Begin
-                // For hatched polygons, check if there are track primitives
-                PolyGroupIter := Poly.GroupIterator_Create;
-                PolyGroupIter.AddFilter_ObjectSet(MkSet(eTrackObject));
-
-                PolyPrimitive := PolyGroupIter.FirstPCBObject;
-                While PolyPrimitive <> NIL Do
-                Begin
-                    If PolyPrimitive.ObjectId = eTrackObject Then
-                    Begin
-                        // Check if track connects to pad
-                        If TrackInPad(Board, Pad, PolyPrimitive) Then
-                        Begin
-                            ThermalWidth := ThermalWidth + CoordToMils(PolyPrimitive.Width);
-                        End;
-                    End;
-
-                    PolyPrimitive := PolyGroupIter.NextPCBObject;
-                End;
-
-                Poly.GroupIterator_Destroy(PolyGroupIter);
-            End;
-
-            // Add thermal width from this polygon to total
-            Width := Width + ThermalWidth;
-        End;
-
-        Poly := PolyIterator.NextPCBObject;
-    End;
-    Board.BoardIterator_Destroy(PolyIterator);
 
     result := Width;
 end;
@@ -335,15 +194,10 @@ end;
 
 function Get_Thermal_Ratio(Board: IPCB_Board, Cmp: IPCB_Component): Double;
 var
-    Cnt1, Cnt2 : Integer;
     PadIterator     : IPCB_GroupIterator;
-    TrackIterator : IPCB_GroupIterator;
     Pad            : IPCB_Pad;
-    Track : IPCB_Track;
     Ratio :   Double;
     W1, W2, Width : Integer;
-    TrackWidth, PolyWidth : Integer;
-    StringDes : TPCBString;
     PadCnt : Integer;
 begin
     PadIterator := Cmp.GroupIterator_Create;
@@ -351,7 +205,6 @@ begin
 
     W1 := 0;
     W2 := 0;
-    Width := 0;
     Ratio := 0;
     PadCnt := 1;
     Pad := PadIterator.FirstPCBObject;
@@ -359,12 +212,7 @@ begin
     Begin
         If Pad.Layer = Cmp.Layer Then
         Begin
-            StringDes := Pad.Name;
-
-            // Get width from both tracks and polygons
-            TrackWidth := TrackOverPadWidth(Board, Pad);
-            PolyWidth := PolyOverPadWidth(Board, Pad);
-            Width := TrackWidth + PolyWidth;
+            Width := TrackOverPadWidth(Board, Pad);
 
             If PadCnt = 1 Then
             Begin
@@ -380,10 +228,9 @@ begin
     End;
     Cmp.GroupIterator_Destroy(PadIterator);
 
-    // If infinite ratio (one pad has no thermal connection)
     If (W1 = 0) or (W2 = 0) Then
     Begin
-        result := 1000000; // Large arbitrary number
+        result := 1000000;
         Exit;
     End;
 
@@ -396,33 +243,105 @@ begin
 end;
 
 {..............................................................................}
-Procedure RunFindTombstones;
+procedure SetComponentSelected(Des: String, IsSelected: Boolean, Dummy: Integer);
+var
+    Iterator : IPCB_BoardIterator;
+    Cmp      : IPCB_Component;
+begin
+    Iterator := GlbBoard.BoardIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
+    Iterator.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+    Iterator.AddFilter_Method(eProcessAll);
+
+    Cmp := Iterator.FirstPCBObject;
+    While Cmp <> Nil Do
+    Begin
+        If Cmp.Name.Text = Des Then
+        Begin
+            Cmp.Selected := IsSelected;
+            Break;
+        End;
+        Cmp := Iterator.NextPCBObject;
+    End;
+    GlbBoard.BoardIterator_Destroy(Iterator);
+end;
+{..............................................................................}
+
+{..............................................................................}
+procedure ZoomToComponent(Des: String, Dummy: Integer);
+var
+    Iterator : IPCB_BoardIterator;
+    Cmp      : IPCB_Component;
+    Rect     : TCoordRect;
+    Margin   : Integer;
+begin
+    Iterator := GlbBoard.BoardIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
+    Iterator.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+    Iterator.AddFilter_Method(eProcessAll);
+
+    Cmp := Iterator.FirstPCBObject;
+    While Cmp <> Nil Do
+    Begin
+        If Cmp.Name.Text = Des Then
+        Begin
+            Cmp.Selected := True;
+            Rect := Cmp.BoundingRectangleNoNameCommentForSignals;
+            Margin := MilsToCoord(200);
+            GlbBoard.GraphicalView_ZoomOnRect(Rect.Left - Margin, Rect.Bottom - Margin, Rect.Right + Margin, Rect.Top + Margin);
+            Break;
+        End;
+        Cmp := Iterator.NextPCBObject;
+    End;
+    GlbBoard.BoardIterator_Destroy(Iterator);
+end;
+{..............................................................................}
+
+{..............................................................................}
+procedure SortByRatioDescending(Desigs: TStringList, Ratios: TStringList, Dummy: Integer);
+var
+    i, j : Integer;
+    R1, R2 : Double;
+begin
+    for i := 0 to Ratios.Count - 2 do
+        for j := 0 to Ratios.Count - i - 2 do
+        begin
+            R1 := StrToFloat(Ratios.Strings[j]);
+            R2 := StrToFloat(Ratios.Strings[j + 1]);
+            if R1 < R2 then
+            begin
+                Desigs.Exchange(j, j + 1);
+                Ratios.Exchange(j, j + 1);
+            end;
+        end;
+end;
+{..............................................................................}
+
+{..............................................................................}
+procedure RunAnalysis(TargetLayer: Integer, Dummy: Integer);
 Const
-    AREA_0603 = 10000; // mils (Approximation & Includes Courtyard)
-    MAX_RATIO = 2.5;
+    AREA_0603  = 10000;
+    MAX_RATIO  = 2.5;
 Var
-    Board          : IPCB_Board;
     Iterator       : IPCB_BoardIterator;
-    Filter_Size    : Integer;
     Cmp            : IPCB_Component;
-    Pad            : IPCB_Pad;
-    PadIterator     : IPCB_GroupIterator;
-    PadCnt          : Integer;
-    CmpRect         : TCoordRect;
-    CmpArea            : Integer;
-    Des                : TPCBString;
-    Ratio : Double;
-    KeepRunning : Boolean;
-    Polygon       : IPCB_Polygon;
+    CmpRect        : TCoordRect;
+    CmpArea        : Integer;
+    PadCnt         : Integer;
+    Ratio          : Double;
+    Desigs         : TStringList;
+    Ratios         : TStringList;
+    i              : Integer;
+    Des            : TPCBString;
 Begin
-    // Retrieve the current board
-    Board := PCBServer.GetCurrentPCBBoard;
-    If Board = Nil Then Exit;
+    Desigs := TStringList.Create;
+    Ratios := TStringList.Create;
 
-    ShowMessage('Tombstone Finder: Checking for thermal imbalance in small components. Showing width ratios greater than ' + FloatToStr(MAX_RATIO));
+    lblInfo.Caption := 'Analyzing...';
+    Application.ProcessMessages;
+    BeginHourGlass;
 
-    // Create the iterator that will look for Component Body objects only
-    Iterator := Board.BoardIterator_Create;
+    Iterator := GlbBoard.BoardIterator_Create;
     Iterator.AddFilter_ObjectSet(MkSet(eComponentObject));
     Iterator.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
     Iterator.AddFilter_Method(eProcessAll);
@@ -430,41 +349,138 @@ Begin
     Cmp := Iterator.FirstPCBObject;
     While (Cmp <> Nil) Do
     Begin
-        If Not(Is_Outside_Board(Board, Cmp)) Then
+        If (Cmp.Layer = TargetLayer) and Not(Is_Outside_Board(GlbBoard, Cmp)) Then
         Begin
             CmpRect := Get_Obj_Rect(Cmp);
-            CmpArea := CoordToMils(CmpRect.Right - CmpRect.Left)*CoordToMils(CmpRect.Top - CmpRect.Bottom);
+            CmpArea := CoordToMils(CmpRect.Right - CmpRect.Left) * CoordToMils(CmpRect.Top - CmpRect.Bottom);
 
-            // If component smaller than 0603
             If CmpArea < AREA_0603 Then
             Begin
-                    PadCnt := Get_Pad_Count(Cmp);
-                    If PadCnt = 2 Then
+                PadCnt := Get_Pad_Count(Cmp);
+                If PadCnt = 2 Then
+                Begin
+                    Ratio := Get_Thermal_Ratio(GlbBoard, Cmp);
+                    If (Ratio >= MAX_RATIO) and (Ratio < 100) Then
                     Begin
-                        Ratio := Get_Thermal_Ratio(Board, Cmp);
-                        If (Ratio >= MAX_RATIO) and (Ratio < 100) Then
-                        Begin
-                           Des := Cmp.Name.Text;
-                           Cmp.Selected := True;
-                           Client.SendMessage('PCB:Zoom', 'Action=Selected' , 255, Client.CurrentView);
-                           KeepRunning := ConfirmNoYes('Component: ' + Des + #13#10 +
-                                                       'Thermal Ratio: ' + FloatToStr(Ratio) + #13#10 +
-                                                       '(Includes tracks and polygon thermals)' + #13#10#13#10 +
-                                                       'Continue searching?');
-                           If not(KeepRunning) Then
-                               Exit;
-                           Cmp.Selected := False;
-                        End;
+                        Des := Cmp.Name.Text;
+                        Desigs.Add(Des);
+                        Ratios.Add(FormatFloat('0.00', Ratio));
                     End;
+                End;
             End;
         End;
-
         Cmp := Iterator.NextPCBObject;
     End;
-    Board.BoardIterator_Destroy(Iterator);
+    GlbBoard.BoardIterator_Destroy(Iterator);
 
-    ShowMessage('Tombstone check complete.');
+    EndHourGlass;
+
+    If Desigs.Count = 0 Then
+    Begin
+        StringGrid.RowCount := 2;
+        StringGrid.Cells[0, 1] := '';
+        StringGrid.Cells[1, 1] := '';
+        lblInfo.Caption := 'No tombstone risks found (ratio > ' + FormatFloat('0.0', MAX_RATIO) + ')';
+        Desigs.Free;
+        Ratios.Free;
+        Exit;
+    End;
+
+    SortByRatioDescending(Desigs, Ratios, 0);
+
+    StringGrid.RowCount := Desigs.Count + 1;
+    For i := 0 to Desigs.Count - 1 Do
+    Begin
+        StringGrid.Cells[0, i + 1] := Desigs.Strings[i];
+        StringGrid.Cells[1, i + 1] := Ratios.Strings[i];
+    End;
+
+    lblInfo.Caption := IntToStr(Desigs.Count) + ' tombstone risks found (ratio > ' + FormatFloat('0.0', MAX_RATIO) + ')';
+
+    Desigs.Free;
+    Ratios.Free;
 End;
 {..............................................................................}
 
+{..............................................................................}
+procedure TFormTombstone.StringGridDblClick(Sender: TObject);
+var
+    Row : Integer;
+begin
+    Row := StringGrid.Row;
+    if (Row < 1) or (Row >= StringGrid.RowCount) then Exit;
+    if StringGrid.Cells[0, Row] = '' then Exit;
+    GlbZoomRow := Row;
+    Self.Position := poDesigned;
+    Self.ModalResult := 100;
+end;
+{..............................................................................}
+
+{..............................................................................}
+procedure TFormTombstone.btnCloseClick(Sender: TObject);
+begin
+    Self.ModalResult := mrCancel;
+end;
+{..............................................................................}
+
+{..............................................................................}
+procedure TFormTombstone.btnRunClick(Sender: TObject);
+var
+    TargetLayer : Integer;
+begin
+    If GlbPrevDes <> '' Then
+    Begin
+        SetComponentSelected(GlbPrevDes, False, 0);
+        GlbPrevDes := '';
+    End;
+
+    If cbLayer.ItemIndex = 1 Then TargetLayer := eBottomLayer
+    Else TargetLayer := eTopLayer;
+
+    RunAnalysis(TargetLayer, 0);
+end;
+{..............................................................................}
+
+{..............................................................................}
+Procedure RunFindTombstones;
+Var
+    mr  : Integer;
+    Des : TPCBString;
+Begin
+    GlbBoard := PCBServer.GetCurrentPCBBoard;
+    If GlbBoard = Nil Then Exit;
+
+    GlbPrevDes := '';
+
+    cbLayer.Items.Clear;
+    cbLayer.Items.Add('Top Layer');
+    cbLayer.Items.Add('Bottom Layer');
+    cbLayer.ItemIndex := 0;
+
+    StringGrid.ColCount := 2;
+    StringGrid.RowCount := 2;
+    StringGrid.FixedRows := 1;
+    StringGrid.FixedCols := 0;
+    StringGrid.Cells[0, 0] := 'Designator';
+    StringGrid.Cells[1, 0] := 'Copper Ratio';
+    StringGrid.Cells[0, 1] := '';
+    StringGrid.Cells[1, 1] := '';
+    StringGrid.ColWidths[0] := 200;
+    StringGrid.ColWidths[1] := 180;
+
+    lblInfo.Caption := 'Select a layer and click Analyze.';
+
+    Repeat
+        mr := FormTombstone.ShowModal;
+        If mr = 100 Then
+        Begin
+            If GlbPrevDes <> '' Then SetComponentSelected(GlbPrevDes, False, 0);
+            Des := StringGrid.Cells[0, GlbZoomRow];
+            ZoomToComponent(Des, 0);
+            GlbPrevDes := Des;
+        End;
+    Until mr <> 100;
+
+    If GlbPrevDes <> '' Then SetComponentSelected(GlbPrevDes, False, 0);
+End;
 {..............................................................................}
