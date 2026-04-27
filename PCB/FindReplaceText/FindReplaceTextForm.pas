@@ -21,9 +21,37 @@
 { Created:  2025                                                               }
 {..............................................................................}
 
+Interface
+
+Type
+  TFormFindReplaceText = class(TForm)
+    LabelFind             : TLabel;
+    LabelReplace          : TLabel;
+    LabelLayer            : TLabel;
+    LabelStatus           : TLabel;
+    Bevel1                : TBevel;
+    EditFind              : TEdit;
+    EditReplace           : TEdit;
+    ComboBoxLayer         : TComboBox;
+    CheckBoxCaseSensitive : TCheckBox;
+    CheckBoxWholeWord     : TCheckBox;
+    CheckBoxPartialMatch  : TCheckBox;
+    ButtonFindAll         : TButton;
+    ButtonReplaceAll      : TButton;
+    ButtonPreview         : TButton;
+    ButtonClose           : TButton;
+    procedure ButtonFindAllClick(Sender: TObject);
+    procedure ButtonReplaceAllClick(Sender: TObject);
+    procedure ButtonPreviewClick(Sender: TObject);
+    procedure ButtonCloseClick(Sender: TObject);
+  End;
+
 Var
-    Board              : IPCB_Board;
-    LayerIndexArray    : TList;
+    FormFindReplaceText : TFormFindReplaceText;
+    Board               : IPCB_Board;
+    LayerIndexArray     : TList;
+
+Implementation
 
 {..............................................................................}
 { Populates the layer combo box with all available layers                      }
