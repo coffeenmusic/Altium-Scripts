@@ -205,6 +205,21 @@ Begin
      Else If ContainsText(t, 'l-') Then
      Begin
        result := -1;
+     End
+     // Last resort: a bare trailing p/n/m, e.g. RBI-CAM1-CP / RBI-CAM1-CN.
+     // Deliberately checked after every rule above so names like TX_P_IN
+     // (matched by the '_p' rule) keep the polarity they already had.
+     Else If AnsiEndsStr('p', t) Then
+     Begin
+       result := 1;
+     End
+     Else If AnsiEndsStr('n', t) Then
+     Begin
+       result := -1;
+     End
+     Else If AnsiEndsStr('m', t) Then
+     Begin
+       result := -1;
      End;
 End;
 
