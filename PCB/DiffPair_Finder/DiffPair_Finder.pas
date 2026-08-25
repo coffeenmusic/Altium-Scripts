@@ -583,6 +583,81 @@ Begin
     result := Existing;
 End;
 
+// Removes differential pair objects whose nets no longer exist on the board.
+// When a net is renamed or deleted, the diff pair keeps its name but its
+// net references go stale (shown as "No Net" in Altium). Returns the number
+// of stale pairs removed.
+Function RemoveStaleDiffPairs(Dummy): Integer;
+Var
+    Iterator      : IPCB_BoardIterator;
+    ClassIterator : IPCB_BoardIterator;
+    DiffPair      : IPCB_DifferentialPair;
+    DiffClass     : IPCB_ObjectClass;
+    StaleList     : TInterfaceList;
+    I             : Integer;
+    IsStale       : Boolean;
+Begin
+    result := 0;
+    StaleList := TInterfaceList.Create;
+
+    // Collect stale pairs first, then remove - don't delete while iterating
+    Iterator := Board.BoardIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eDifferentialPairObject));
+    Iterator.AddFilter_LayerSet(AllLayers);
+    Iterator.AddFilter_Method(eProcessAll);
+
+    DiffPair := Iterator.FirstPCBObject;
+    While DiffPair <> Nil Do
+    Begin
+        IsStale := (DiffPair.PositiveNet = Nil) Or (DiffPair.NegativeNet = Nil);
+        If Not IsStale Then
+        Begin
+            If (LowerCase(DiffPair.PositiveNet.Name) = 'no net') Or
+               (LowerCase(DiffPair.NegativeNet.Name) = 'no net') Then
+                IsStale := True;
+        End;
+
+        If IsStale Then StaleList.Add(DiffPair);
+
+        DiffPair := Iterator.NextPCBObject;
+    End;
+    Board.BoardIterator_Destroy(Iterator);
+
+    result := StaleList.Count;
+
+    If StaleList.Count > 0 Then
+    Begin
+        Try
+            PCBServer.PreProcess;
+
+            For I := 0 To StaleList.Count - 1 Do
+            Begin
+                DiffPair := StaleList.Items[I];
+
+                // Remove the pair from any non-super diff pair classes so no
+                // stale member names are left behind
+                ClassIterator := Board.BoardIterator_Create;
+                ClassIterator.SetState_FilterAll;
+                ClassIterator.AddFilter_ObjectSet(MkSet(eClassObject));
+                DiffClass := ClassIterator.FirstPCBObject;
+                While DiffClass <> Nil Do
+                Begin
+                    If (DiffClass.MemberKind = eClassMemberKind_DifferentialPair) And Not(DiffClass.SuperClass) Then
+                        DiffClass.RemoveMember(DiffPair);
+                    DiffClass := ClassIterator.NextPCBObject;
+                End;
+                Board.BoardIterator_Destroy(ClassIterator);
+
+                Board.RemovePCBObject(DiffPair);
+            End;
+        Finally
+            PCBServer.PostProcess;
+        End;
+    End;
+
+    StaleList.Free;
+End;
+
 Function GetUnclassifiedDiffPairs(Dummy): TStringList;
 Var
     Iterator       : IPCB_BoardIterator;
@@ -1182,6 +1257,11 @@ Begin
     // Retrieve the current board
     Board := PCBServer.GetCurrentPCBBoard;
     If Board = Nil Then Exit;
+
+    // 0. Remove stale diff pairs whose nets no longer exist (show "No Net")
+    cnt := RemoveStaleDiffPairs(Nil);
+    If cnt > 0 Then
+        ShowMessage('Removed ' + IntToStr(cnt) + ' stale differential pair(s) with no real nets.');
 
     // 1. Get All nets for each pin in a component
     cmps := GetAllPinsSortedByComponent(Nil);
