@@ -882,6 +882,99 @@ Begin
      Cmp.GroupIterator_Destroy(GrpIter);
 End;
 
+// For a 4-pin pass-through component (common-mode choke, dual R/C array)
+// carrying both nets of a diff pair, finds the two output nets on the far
+// side and assigns them to pCon/nCon. Assignment is by net name polarity
+// when the output names carry one (+/-, p/n, etc.); otherwise falls back to
+// pad geometry - a winding's output pad sits directly across from its input
+// pad, so the output pad nearest the P input pad carries the P output.
+Function GetChokeConnectedNets(Cmp: IPCB_Component, pStr: String, nStr: String, var pCon: String, var nCon: String): Boolean;
+Var
+    GrpIter    : IPCB_GroupIterator;
+    Pad        : IPCB_Pad;
+    netName    : String;
+    otherNames : TStringList;
+    otherX     : TList;
+    otherY     : TList;
+    pXc, pYc   : Integer;
+    foundP     : Boolean;
+    pol0, pol1 : Integer;
+    d0, d1     : Double;
+    idxP       : Integer;
+Begin
+    result := False;
+    pCon := '';
+    nCon := '';
+    foundP := False;
+
+    otherNames := TStringList.Create;
+    otherX := TList.Create;
+    otherY := TList.Create;
+
+    GrpIter := Cmp.GroupIterator_Create;
+    GrpIter.SetState_FilterAll;
+    GrpIter.AddFilter_ObjectSet(MkSet(ePadObject));
+
+    Pad := GrpIter.FirstPCBObject;
+    While Pad <> Nil Do
+    Begin
+        If (Pad.InComponent) And (Pad.Net <> Nil) Then
+        Begin
+            netName := Pad.Net.Name;
+
+            If LowerCase(netName) = LowerCase(pStr) Then
+            Begin
+                pXc := Pad.X;
+                pYc := Pad.Y;
+                foundP := True;
+            End
+            Else If (LowerCase(netName) <> LowerCase(nStr)) And Not(ContainsText(LowerCase(netName), 'gnd')) Then
+            Begin
+                If otherNames.IndexOf(netName) = -1 Then
+                Begin
+                    otherNames.Add(netName);
+                    otherX.Add(Pad.X);
+                    otherY.Add(Pad.Y);
+                End;
+            End;
+        End;
+
+        Pad := GrpIter.NextPCBObject;
+    End;
+    Cmp.GroupIterator_Destroy(GrpIter);
+
+    // Exactly two output nets means this really is a pass-through pair part
+    If foundP And (otherNames.Count = 2) Then
+    Begin
+        pol0 := DiffPolarity(otherNames[0]);
+        pol1 := DiffPolarity(otherNames[1]);
+
+        If (pol0 = 1) And (pol1 = -1) Then
+            idxP := 0
+        Else If (pol0 = -1) And (pol1 = 1) Then
+            idxP := 1
+        Else
+        Begin
+            // Ambiguous names (e.g. auto-named NetL1_2): use pad geometry
+            d0 := Abs(CoordToMils(otherX.Items[0]) - CoordToMils(pXc)) +
+                  Abs(CoordToMils(otherY.Items[0]) - CoordToMils(pYc));
+            d1 := Abs(CoordToMils(otherX.Items[1]) - CoordToMils(pXc)) +
+                  Abs(CoordToMils(otherY.Items[1]) - CoordToMils(pYc));
+
+            If d0 <= d1 Then idxP := 0
+            Else idxP := 1;
+        End;
+
+        pCon := otherNames[idxP];
+        nCon := otherNames[1 - idxP];
+        result := True;
+    End;
+
+    otherNames.Free;
+    otherX.Free;
+    otherY.Free;
+End;
+
 Function IsConnectedDiffPair(cwn: TStringList, pStr: String, nStr: String, var pCon: String, var nCon: String): Boolean;
 Var
     Cmp : IPCB_Component;
@@ -896,6 +989,17 @@ Begin
     nCon := '';
 
     If (cwn.IndexOfName(pStr) = -1) or (cwn.IndexOfName(nStr) = -1) Then Exit;
+
+    // 4-pin pass-through (common-mode choke, dual R/C array): both nets of
+    // the pair go through the same component, so trace both windings at once
+    If cwn.Values[pStr] = cwn.Values[nStr] Then
+    Begin
+        Cmp := Board.GetPcbComponentByRefDes(cwn.Values[pStr]);
+        If Cmp <> Nil Then
+            result := GetChokeConnectedNets(Cmp, pStr, nStr, pCon, nCon);
+        inCmps.Free;
+        Exit;
+    End;
 
     inCmps.DelimitedText := cwn.Values[pStr];
     // TODO: How to handle if net has multiple connected R's or C's?
@@ -988,8 +1092,8 @@ Var
     Cmp : IPCB_Component;
     Pad : IPCB_Pad;
     cwn : TStringList;
-    CmpDes, MatchedNet : String;
-    MatchCount : Integer;
+    CmpDes, MatchedNet, MatchedNet2 : String;
+    MatchCount, PadCount : Integer;
 Begin
     cwn := TStringList.Create;
     cwn.Duplicates := dupIgnore;
@@ -1005,11 +1109,17 @@ Begin
     Begin
         CmpDes := Cmp.Name.Text;
 
-        // Only consider Resistors and Capacitors
-        If AnsiStartsStr('R', CmpDes) Or AnsiStartsStr('C', CmpDes) Then
+        // Only consider passives a pair can pass through: Resistors,
+        // Capacitors, Inductors/Chokes, F* parts (Ferrite beads FB,
+        // Filters FL, Fuses F) and Transformers
+        If AnsiStartsStr('R', CmpDes) Or AnsiStartsStr('C', CmpDes) Or
+           AnsiStartsStr('L', CmpDes) Or AnsiStartsStr('F', CmpDes) Or
+           AnsiStartsStr('T', CmpDes) Then
         Begin
             MatchCount := 0;
+            PadCount := 0;
             MatchedNet := '';
+            MatchedNet2 := '';
 
             GrpIter := Cmp.GroupIterator_Create;
             GrpIter.SetState_FilterAll;
@@ -1022,10 +1132,17 @@ Begin
                 Begin
                     If Pad.Net <> Nil Then
                     Begin
+                        Inc(PadCount);
+
                         If nets.IndexOf(Pad.Net.Name) >= 0 Then
                         Begin
                              Inc(MatchCount);
-                             MatchedNet := Pad.Net.Name;
+
+                             // Track up to two distinct matched net names
+                             If MatchedNet = '' Then
+                                 MatchedNet := Pad.Net.Name
+                             Else If (Pad.Net.Name <> MatchedNet) And (MatchedNet2 = '') Then
+                                 MatchedNet2 := Pad.Net.Name;
                         End;
                     End;
                 End;
@@ -1034,11 +1151,19 @@ Begin
             End;
             Cmp.GroupIterator_Destroy(GrpIter);
 
-            // Only add if exactly one pad has a known net (series component).
+            // Series 2-pin component: exactly one pad has a known net.
             // Skip if both pads match (termination resistor between the pair).
-            If MatchCount = 1 Then
+            If (PadCount = 2) And (MatchCount = 1) Then
             Begin
                 cwn.Add(MatchedNet+'='+CmpDes);
+            End
+            // 4-pin pass-through (common-mode choke, dual R/C array): two
+            // pads carry two different known nets, the other two pads carry
+            // the outputs. Register the component under both nets.
+            Else If (PadCount = 4) And (MatchCount = 2) And (MatchedNet2 <> '') Then
+            Begin
+                cwn.Add(MatchedNet+'='+CmpDes);
+                cwn.Add(MatchedNet2+'='+CmpDes);
             End;
         End;
 
