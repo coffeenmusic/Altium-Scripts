@@ -55,6 +55,13 @@ begin
    begin
       if Board.SelectecObject[i].ObjectId = eTrackObject then
       begin
+          // Ignore micro-segments (the 1 to 6 unit jogs Altium leaves behind
+          // when routing is nudged). They carry no length worth compensating,
+          // their direction is meaningless, and they corrupted the bend count.
+          // Their neighbours still touch through their own widths, so the run
+          // stays connected without them.
+          if Board.SelectecObject[i].GetState_Length < 2000 then continue;   // 2000 units = 0.2 mil
+
           if (NetName = '') or (Board.SelectecObject[i].Net.Name = NetName) then
           begin
               TrackList.Add(Board.SelectecObject[i]);
@@ -305,36 +312,88 @@ begin
     Slope := (Track.y2 - Track.y1)/(Track.x2 - Track.x1);
 end;
 
+// Finds where Track and PrevTrack meet by taking the CLOSEST pair of
+// endpoints. Returns which pair it is: 0 = Track start meets PrevTrack start,
+// 1 = Track start meets PrevTrack end, 2 = Track end meets PrevTrack start,
+// 3 = Track end meets PrevTrack end, or -1 if the tracks do not touch
+// (closest ends more than 0.1 mil apart). The caller reads the coordinates
+// off the tracks from that code.
+// Two earlier approaches both failed here: exact equality missed corners
+// where the script had shortened a track by a unit or two, and "first
+// endpoint pair within a tolerance" picked the wrong end of very short
+// tracks, turning a cancelling pair of turns into a 180 degree error.
+// A version that handed the coordinates back through six var parameters
+// produced garbage angles at runtime, so this deliberately returns a single
+// value instead.
+function MatchTrackEnds(Track: IPCB_Track, PrevTrack: IPCB_Track): Integer;
+var
+    k, bestK           : Integer;
+    tx, ty, px, py     : Integer;
+    d, best            : Integer;
+begin
+    bestK := -1;
+    best := 0;
+    for k := 0 to 3 do
+    begin
+        if k < 2 then
+        begin
+            tx := Track.x1; ty := Track.y1;
+        end
+        else
+        begin
+            tx := Track.x2; ty := Track.y2;
+        end;
+        if (k = 0) or (k = 2) then
+        begin
+            px := PrevTrack.x1; py := PrevTrack.y1;
+        end
+        else
+        begin
+            px := PrevTrack.x2; py := PrevTrack.y2;
+        end;
+        // Manhattan distance on purpose. DelphiScript ignores declared types
+        // and does integer arithmetic on integer values, so squaring a
+        // coordinate difference (up to ~1e7 units) overflowed 32 bits and the
+        // "closest" pair was chosen by garbage, giving non-45 degree corners.
+        d := abs(tx - px) + abs(ty - py);
+        if (bestK < 0) or (d < best) then
+        begin
+            best := d;
+            bestK := k;
+        end;
+    end;
+
+    // Closest ends still more than 0.1 mil apart: the tracks do not meet
+    if best > 1000 then bestK := -1;
+    result := bestK;
+end;
+
 function GetCoordFromLocation(Track: IPCB_Track, PrevTrack: IPCB_Track, Location:String, var x: Integer, var y: Integer);
 var
     x_cent, y_cent, x_beg, y_beg, x_end, y_end: Integer;
+    k: Integer;
 begin
-    if (Track.x1 = PrevTrack.x1) and (Track.y1 = PrevTrack.y1) then
+    // Which ends meet (see MatchTrackEnds); not touching falls back to the
+    // tracks' own geometry rather than leaving the coordinates unset
+    k := MatchTrackEnds(Track, PrevTrack);
+    if (k = 0) or (k = 1) or (k < 0) then
     begin
         x_cent := Track.x1; y_cent := Track.y1;
         x_end := Track.x2; y_end := Track.y2;
-        x_beg := PrevTrack.x2; y_beg := PrevTrack.y2;
     end
-    else if (Track.x1 = PrevTrack.x2) and (Track.y1 = PrevTrack.y2) then
-    begin
-        x_cent := Track.x1; y_cent := Track.y1;
-        x_end := Track.x2; y_end := Track.y2;
-        x_beg := PrevTrack.x1; y_beg := PrevTrack.y1;
-    end
-    else if (Track.x2 = PrevTrack.x1) and (Track.y2 = PrevTrack.y1) then
+    else
     begin
         x_cent := Track.x2; y_cent := Track.y2;
         x_end := Track.x1; y_end := Track.y1;
-        x_beg := PrevTrack.x2; y_beg := PrevTrack.y2;
-    end
-    else if (Track.x2 = PrevTrack.x2) and (Track.y2 = PrevTrack.y2) then
-    begin
-        x_cent := Track.x2; y_cent := Track.y2;
-        x_end := Track.x1; y_end := Track.y1;
-        x_beg := PrevTrack.x1; y_beg := PrevTrack.y1;
     end;
-
-
+    if (k = 1) or (k = 3) then
+    begin
+        x_beg := PrevTrack.x1; y_beg := PrevTrack.y1;
+    end
+    else
+    begin
+        x_beg := PrevTrack.x2; y_beg := PrevTrack.y2;
+    end;
 
     if LowerCase(Location) = 'begin' then
     begin
@@ -362,73 +421,57 @@ begin
     end;
 end;
 
+// Signed angle between PrevTrack and Track at the corner they share, in
+// degrees: 0 for collinear tracks, +/-45 for a 45 degree corner, +/-90 for a
+// square corner. Independent of which way either track happened to be drawn.
 function GetAngleBetweenTracks(Track: IPCB_Track, PrevTrack: IPCB_Track): Double;
 var
-    Angle, m1, m2, r1, r2: Double;
-    s1, s2: Boolean;
+    Angle, r1, r2: Double;
     x1, x2, y1, y2, px2, py2: Integer;
+    k: Integer;
 begin
-    if (Track.x1 = PrevTrack.x1) and (Track.y1 = PrevTrack.y1) then
-    begin
-        x1 := Track.x1; y1 := Track.y1;
-        x2 := Track.x2; y2 := Track.y2;
-        px2 := PrevTrack.x2; py2 := PrevTrack.y2;
-    end
-    else if (Track.x1 = PrevTrack.x2) and (Track.y1 = PrevTrack.y2) then
-    begin
-        x1 := Track.x1; y1 := Track.y1;
-        x2 := Track.x2; y2 := Track.y2;
-        px2 := PrevTrack.x1; py2 := PrevTrack.y1;
-    end
-    else if (Track.x2 = PrevTrack.x1) and (Track.y2 = PrevTrack.y1) then
-    begin
-        x1 := Track.x2; y1 := Track.y2;
-        x2 := Track.x1; y2 := Track.y1;
-        px2 := PrevTrack.x2; py2 := PrevTrack.y2;
-    end
-    else if (Track.x2 = PrevTrack.x2) and (Track.y2 = PrevTrack.y2) then
-    begin
-        x1 := Track.x2; y1 := Track.y2;
-        x2 := Track.x1; y2 := Track.y1;
-        px2 := PrevTrack.x1; py2 := PrevTrack.y1;
-    end;
+    result := 0;
 
-    s1 := GetSlope(Track, m1);
-    s2 := GetSlope(PrevTrack, m2);
-    if (s1) and (s2) then
+    // The pairing step can list the same track twice; that is not a corner
+    if SameTrack(Track, PrevTrack) then exit;
+
+    // Tracks that do not meet have no corner between them
+    k := MatchTrackEnds(Track, PrevTrack);
+    if k < 0 then exit;
+
+    // (x1,y1) = the shared corner, (x2,y2) = far end of Track,
+    // (px2,py2) = far end of PrevTrack
+    if k < 2 then
     begin
-         Angle := RadToDeg(arctan((m2 - m1)/(1+m1*m2)));
+        x1 := Track.x1; y1 := Track.y1;
+        x2 := Track.x2; y2 := Track.y2;
     end
     else
     begin
-         r1 := GetTrackRotation(Track, False);
-         r2 := GetTrackRotation(PrevTrack, False);
-
-         if (abs(r1) = 90) or (r1 = 270) then
-         begin
-             if y1 > y2 then r1 := 270;
-             if y1 < y2 then r1 := 90;
-         end;
-         if (abs(r1) = 180) or (r1 = 0) then
-         begin
-             if x1 > x2 then r1 := 180;
-             if x1 < x2 then r1 := 0;
-         end;
-
-         if (abs(r2) = 90) or (r2 = 270) then
-         begin
-             if y1 > py2 then r2 := 90;
-             if y1 < py2 then r2 := 270;
-         end;
-         if (abs(r2) = 180) or (r2 = 0) then
-         begin
-             if x1 > px2 then r2 := 0;
-             if x1 < px2 then r2 := 180;
-         end;
-
-         Angle :=  r2 - r1;
-         Angle := Angle mod 90;
+        x1 := Track.x2; y1 := Track.y2;
+        x2 := Track.x1; y2 := Track.y1;
     end;
+    if (k = 1) or (k = 3) then
+    begin
+        px2 := PrevTrack.x1; py2 := PrevTrack.y1;
+    end
+    else
+    begin
+        px2 := PrevTrack.x2; py2 := PrevTrack.y2;
+    end;
+
+    // Direction of travel through the shared point for each track. Using the
+    // shared point makes this independent of which way each track was drawn.
+    // The old code used the drawn direction for diagonal tracks next to
+    // vertical ones, so the sign of those turns depended on drawing direction
+    // and left/right turns cancelled wrongly; it also folded the result with
+    // "mod 90", which threw away 90 degree corners entirely.
+    r1 := RadToDeg(ArcTan2(y2 - y1, x2 - x1));      // this track, away from the corner
+    r2 := RadToDeg(ArcTan2(y1 - py2, x1 - px2));    // previous track, into the corner
+
+    Angle := r2 - r1;
+    while Angle > 180 do Angle := Angle - 360;
+    while Angle <= -180 do Angle := Angle + 360;
     result := Angle;
 end;
 
@@ -442,7 +485,7 @@ begin
    TotalRotation := 0;
    for i:=1 to TrackList.Count-1 do
    begin
-       Rotation := GetAngleBetweenTracks(TrackList[i], TrackList[i-1]) mod 90;
+       Rotation := GetAngleBetweenTracks(TrackList[i], TrackList[i-1]);
        TotalRotation := TotalRotation + Rotation;
    end;
    result := TotalRotation;
@@ -452,22 +495,34 @@ function GetPairedTracksOnly(gap: Double, TrackList1: TInterfaceList, TrackList2
 var
     i, j: Integer;
     trk1, trk2: IPCB_Track;
-    rot1, rot2, dist: Double;
+    rot1, rot2, dist, gapTol, rotTol, rotDiff: Double;
 begin
     Diff1 := TInterfaceList.Create; Diff2 := TInterfaceList.Create;
+
+    // Routed gaps and 45 degree segments are rarely bit-exact, so compare with
+    // a little slop instead of exact equality. Exact matching dropped tracks on
+    // one side only, so the two bend totals disagreed and the run aborted with
+    // "Error getting differential pair bend".
+    gapTol := 0.5;                                   // mils
+    if gap * 0.1 > gapTol then gapTol := gap * 0.1;
+    rotTol := 1.0;                                   // degrees
 
     for i:=0 to TrackList1.Count - 1 do
     begin
         trk1 := TrackList1[i];
+        rot1 := GetTrackRotation(trk1, False);
         for j:=0 to TrackList2.Count-1 do
         begin
             trk2 := TrackList2[j];
             dist := CoordToMils(Board.PrimPrimDistance(trk1, trk2));
-            if dist = gap then
+            if abs(dist - gap) <= gapTol then
             begin
-                rot1 := GetTrackRotation(trk1, False);
                 rot2 := GetTrackRotation(trk2, False);
-                if rot1 = rot2 then
+                // Parallel means same direction or exactly opposite (a track
+                // drawn right-to-left is still parallel to one drawn left-to-right)
+                rotDiff := abs(rot1 - rot2);
+                if rotDiff > 180 then rotDiff := 360 - rotDiff;
+                if (rotDiff <= rotTol) or (abs(rotDiff - 180) <= rotTol) then
                 begin
                     Diff1.Add(trk1); Diff2.Add(trk2);
                 end;
@@ -476,29 +531,62 @@ begin
     end;
 end;
 
-function GetDiffPairBend(TrackList1: TInterfaceList, TrackList2: TInterfaceList, gap: Double) : Double;
+// The part of TrackList (a sorted run) from the first track that has a partner
+// in Paired to the last one, keeping every track in between
+function TrimToPairedRegion(TrackList: TInterfaceList, Paired: TInterfaceList): TInterfaceList;
 var
-    Track: IPCB_Track;
-    i, trkLen: Integer;
-    Bend1, Bend2 : Double;
-    RotList1, RotList2, Diff1, Diff2: TInterfaceList;
+    i, first, last: Integer;
+begin
+    result := TInterfaceList.Create;
+    first := -1;
+    last := -1;
+    for i := 0 to TrackList.Count - 1 do
+    begin
+        if Paired.IndexOf(TrackList[i]) >= 0 then
+        begin
+            if first < 0 then first := i;
+            last := i;
+        end;
+    end;
+    if first < 0 then exit;
+    for i := first to last do result.Add(TrackList[i]);
+end;
+
+// Total bend of one run of the pair, measured over the stretch where the two
+// nets run parallel at the pair gap. Returns -1 when the two sides disagree or
+// when no tracks pair up at all; Bend1, Bend2 and PairedCount let the caller
+// say why.
+function GetDiffPairBend(TrackList1: TInterfaceList, TrackList2: TInterfaceList, gap: Double, var Bend1: Double, var Bend2: Double, var PairedCount: Integer) : Double;
+var
+    Diff1, Diff2, Region1, Region2: TInterfaceList;
 begin
    GetPairedTracksOnly(gap, TrackList1, TrackList2, Diff1, Diff2);
+   PairedCount := Diff1.Count;
 
-   Bend1 := 0; Bend2 := 0;
-   Bend1 := GetTrackRotationDelta(Diff1);
-   Bend2 := GetTrackRotationDelta(Diff2);
-   if Bend1 = Bend2 then
-   begin
-       result := Bend1;
-       exit;
-   end
-   else
+   // Sum the turns over the whole run between the first and last paired
+   // tracks, not just over the paired tracks themselves. A corner whose
+   // diagonal sits at a slightly different spacing (a pitch change, an
+   // existing bump) is still a corner; summing only the paired tracks skipped
+   // those corners and under-counted the bend.
+   Region1 := TrimToPairedRegion(TrackList1, Diff1);
+   Region2 := TrimToPairedRegion(TrackList2, Diff2);
+   Bend1 := GetTrackRotationDelta(Region1);
+   Bend2 := GetTrackRotationDelta(Region2);
+   Region1.Free;
+   Region2.Free;
+
+   if PairedCount = 0 then
    begin
        result := -1;
-       ShowMessage('Unable to calculate differential pair bend. Try running Route --> Retrace Selected before running the script.');
        exit;
    end;
+
+   // Both sides are sums of 45/90 degree steps, so anything under a degree
+   // apart is numerical noise rather than a real disagreement
+   if abs(Bend1 - Bend2) < 1 then
+       result := Bend1
+   else
+       result := -1;
 end;
 
 function GetTrackLength(TrackList: TInterfaceList) : Double;
@@ -670,85 +758,144 @@ end;
 
 function AddTrackToPCB(Track: IPCB_Track);
 begin
-    PCBServer.SendMessageToRobots(Track.I_ObjectAddress, c_Broadcast, PCBM_BeginModify, c_NoEventData);
-
     Board.AddPCBObject(Track);
 
-    PCBServer.SendMessageToRobots(Track.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
+    // A new object must be announced to the board with a registration message
+    // (Begin/EndModify is for objects that are already on the board). Without
+    // it Altium's net data never learned about the bump tracks, so the PCB
+    // panel Signal Length and the Matched Length rule stayed stale until
+    // something else (an undo/redo) forced a rebuild.
+    PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
+end;
+
+// Creates one bump segment from (ax,ay) to (qx,qy), given in mils, copying
+// width, layer and net from Template, and adds it to the board
+function NewBumpSegment(Template: IPCB_Track, ax: Double, ay: Double, qx: Double, qy: Double): IPCB_Track;
+var
+    Seg: IPCB_Track;
+begin
+    Seg := CopyTrack(Template);
+    Seg.x1 := MilsToCoord(ax);
+    Seg.y1 := MilsToCoord(ay);
+    Seg.x2 := MilsToCoord(qx);
+    Seg.y2 := MilsToCoord(qy);
+    AddTrackToPCB(Seg);
+    result := Seg;
+end;
+
+// Which side of Track the partner net runs on: +1 = left of the x1->x2
+// direction, -1 = right, 0 = unknown. Uses the closest partner track that is
+// PARALLEL to Track. Simply taking the closest partner track went wrong at
+// corners: there the partner's perpendicular track is exactly as close as its
+// parallel one, and its midpoint lies on the wrong side of the line, which
+// sent one bump into the partner net.
+function PartnerSide(Track: IPCB_Track, MatchingTrackList: TInterfaceList): Integer;
+var
+    i: Integer;
+    trk, Best: IPCB_Track;
+    ux, uy, vx, vy, lenU, lenV, cosang, cross, mx, my, p0x, p0y: Double;
+    dist, bestDist: Integer;
+begin
+    result := 0;
+    p0x := CoordToMils(Track.x1);
+    p0y := CoordToMils(Track.y1);
+    ux := CoordToMils(Track.x2) - p0x;
+    uy := CoordToMils(Track.y2) - p0y;
+    lenU := Sqrt(ux*ux + uy*uy);
+    if lenU < 0.01 then exit;
+    ux := ux / lenU;
+    uy := uy / lenU;
+
+    Best := nil;
+    bestDist := 0;
+    for i := 0 to MatchingTrackList.Count - 1 do
+    begin
+        trk := MatchingTrackList[i];
+        vx := CoordToMils(trk.x2) - CoordToMils(trk.x1);
+        vy := CoordToMils(trk.y2) - CoordToMils(trk.y1);
+        lenV := Sqrt(vx*vx + vy*vy);
+        if lenV < 0.01 then continue;
+        cosang := abs(ux*vx + uy*vy) / lenV;      // |cos| of the angle between them
+        if cosang < 0.999 then continue;          // not parallel (more than ~2.5 degrees off)
+        dist := Board.PrimPrimDistance(Track, trk);
+        if (Best = nil) or (dist < bestDist) then
+        begin
+            Best := trk;
+            bestDist := dist;
+        end;
+    end;
+
+    // No parallel partner track at all: fall back to the closest of any angle
+    if Best = nil then Best := GetClosestDiffPair(Track, MatchingTrackList);
+    if Best = nil then exit;
+
+    mx := (CoordToMils(Best.x1) + CoordToMils(Best.x2)) / 2;
+    my := (CoordToMils(Best.y1) + CoordToMils(Best.y2)) / 2;
+    cross := ux * (my - p0y) - uy * (mx - p0x);
+    if cross > 0 then result := 1
+    else if cross < 0 then result := -1;
 end;
 
 function AddBumpToTrack(MatchingTrackList: TInterfaceList, gap: Double, var Track: IPCB_Track): Boolean;
 const
     MIN_OTHER_OBJ_CLEARANCE = 4;
 var
-    side_len, run_len, width, flatLen, closestDist, dist : Double;
-    Bump_Segment, Prev_Bump_Segment: IPCB_Track;
-    i, j, x, y, direction, addRot: Integer;
+    side_len, run_len, flatLen, len, sideStep : Double;
+    ux, uy, nx, ny : Double;
+    p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y : Double;
+    Bump_Segment: IPCB_Track;
+    i, j, x, y: Integer;
     TrksAdded: TInterfaceList;
 begin
    result := True;
-   direction := 1; addRot := 0;
    TrksAdded := TInterfaceList.Create;
 
    CalculateBump(CoordToMils(Track.Width), gap, side_len, run_len);
    flatLen := 2*run_len + 2*(side_len/sqrt(2));
 
-   // First Segment (Flat track)
-   Bump_Segment := CopyTrack(Track);
-   Bump_Segment.SetState_Length(MilsToCoord(run_len));
-   AddTrackToPCB(Bump_Segment);
-   TrksAdded.Add(Bump_Segment);
-
-   x := Bump_Segment.x2;
-   y := Bump_Segment.y2;
-
-   // Second Segment (45 track)
-   Prev_Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment.MoveToXY(x, y);
-   Bump_Segment.SetState_Length(MilsToCoord(side_len));
-   Bump_Segment.RotateBy(direction*45.0);
-   closestDist := CoordToMils(GetClosestDiffPairDistance(Bump_Segment, MatchingTrackList));
-   if closestDist < gap then
+   // All geometry in mils (floats): integer coordinate maths overflows in
+   // DelphiScript. The bump is built from the track's x1,y1 end towards x2,y2.
+   p0x := CoordToMils(Track.x1);
+   p0y := CoordToMils(Track.y1);
+   ux := CoordToMils(Track.x2) - p0x;
+   uy := CoordToMils(Track.y2) - p0y;
+   len := Sqrt(ux*ux + uy*uy);
+   if len < 0.01 then
    begin
-       direction := direction * -1;
-       Bump_Segment.RotateBy(direction*90);
-       if Board.PrimPrimDistance(Bump_Segment, Prev_Bump_Segment) <> 0 then
-       begin
-           Bump_Segment.RotateBy(180);
-           Bump_Segment.MoveToXY(x, y);
-       end;
+       result := False;
+       TrksAdded.Free;
+       exit;
    end;
-   AddTrackToPCB(Bump_Segment);
-   TrksAdded.Add(Bump_Segment);
+   ux := ux / len;
+   uy := uy / len;
 
-   GetCoordFromLocation(Bump_Segment, Prev_Bump_Segment, 'end', x, y);
-
-   // Third Segment (Top flat track)
-   Prev_Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment.MoveToXY(x, y);
-   if SameTrack(Bump_Segment, Prev_Bump_Segment) then
+   // Bump AWAY from the partner net: take the normal opposite to the side the
+   // partner runs on (see PartnerSide). The original code rotated a copy by
+   // 45 degrees, tested clearance, rotated it back by 90 and, if it looked
+   // disconnected, flipped it 180 again; on vertical tracks that last flip
+   // sent the bump into the partner track and shorted the pair.
+   nx := -uy;
+   ny := ux;                                   // left-hand normal
+   if PartnerSide(Track, MatchingTrackList) > 0 then
    begin
-      addRot := 180; // Bump segment didn't move outside previous bump, so rotate 180
+       nx := uy;                               // partner is on the left: go right
+       ny := -ux;
    end;
-   Bump_Segment.SetState_Length(MilsToCoord(run_len));
-   Bump_Segment.RotateBy((direction*-45.0)+addRot);
-   AddTrackToPCB(Bump_Segment);
-   TrksAdded.Add(Bump_Segment);
 
-   GetCoordFromLocation(Bump_Segment, Prev_Bump_Segment, 'end', x, y);
+   // Lead-in flat, 45 degree side, top flat, 45 degree side back to the line
+   sideStep := side_len / Sqrt(2);
+   p1x := p0x + ux * run_len;             p1y := p0y + uy * run_len;
+   p2x := p1x + (ux + nx) * sideStep;     p2y := p1y + (uy + ny) * sideStep;
+   p3x := p2x + ux * run_len;             p3y := p2y + uy * run_len;
+   p4x := p3x + (ux - nx) * sideStep;     p4y := p3y + (uy - ny) * sideStep;
 
-   // Last Segment (-45 track)
-   Prev_Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment := CopyTrack(Bump_Segment);
-   Bump_Segment.MoveToXY(x, y);
-   Bump_Segment.SetState_Length(MilsToCoord(side_len));
-   Bump_Segment.RotateBy(direction*-45.0);
-   AddTrackToPCB(Bump_Segment);
-   TrksAdded.Add(Bump_Segment);
+   TrksAdded.Add(NewBumpSegment(Track, p0x, p0y, p1x, p1y));
+   TrksAdded.Add(NewBumpSegment(Track, p1x, p1y, p2x, p2y));
+   TrksAdded.Add(NewBumpSegment(Track, p2x, p2y, p3x, p3y));
+   TrksAdded.Add(NewBumpSegment(Track, p3x, p3y, p4x, p4y));
 
-   GetCoordFromLocation(Bump_Segment, Prev_Bump_Segment, 'end', x, y);
+   x := MilsToCoord(p4x);
+   y := MilsToCoord(p4y);
 
    // Verify Bump Clearances, Skip first track
    for i:=1 to TrksAdded.Count - 1 do
@@ -761,11 +908,12 @@ begin
                Board.RemovePCBObject(TrksAdded[j]);
            end;
 
-           // Add flat track
+           // No room for a bump here: lay a plain flat track over the same
+           // stretch so the loop can move on
            Bump_Segment := CopyTrack(Track);
            Bump_Segment.SetState_Length(MilsToCoord(flatLen));
            AddTrackToPCB(Bump_Segment);
-       break;
+           break;
        end;
    end;
 
@@ -774,6 +922,7 @@ begin
    Track.SetState_Length(Track.GetState_Length() - MilsToCoord(flatLen));
    Track.MoveToXY(x, y);
    PCBServer.SendMessageToRobots(Track.I_ObjectAddress, c_Broadcast, PCBM_EndModify , c_NoEventData);
+   TrksAdded.Free;
 end;
 
 function CompareRouteDistUpToTrack(Track: IPCB_Track, ShortList: TInterfaceList, LongList: TInterfaceList): Double;
@@ -878,6 +1027,32 @@ begin
         NewTrackList.Add(TrackList[StrToInt(keepIdx[i])]);
     end;
     result := NewTrackList;
+end;
+
+// The connected run of Tracks2 (all partner-net tracks on the layer) that runs
+// alongside Run1: the run containing the partner track closest to the middle
+// of Run1. Tracks2 itself is left untouched.
+function GetRunAlongside(Run1: TInterfaceList, Tracks2: TInterfaceList): TInterfaceList;
+var
+    Ordered: TInterfaceList;
+    Nearest: IPCB_Track;
+    i: Integer;
+begin
+    result := TInterfaceList.Create;
+    if (Run1.Count = 0) or (Tracks2.Count = 0) then exit;
+
+    Nearest := GetClosestDiffPair(Run1[Run1.Count div 2], Tracks2);
+    if Nearest = nil then exit;
+
+    // SortTrackList walks the run containing the first track it is given
+    Ordered := TInterfaceList.Create;
+    Ordered.Add(Nearest);
+    for i := 0 to Tracks2.Count - 1 do
+    begin
+        if Tracks2[i] <> Nearest then Ordered.Add(Tracks2[i]);
+    end;
+    result := SortTrackList(Ordered);
+    Ordered.Free;
 end;
 
 function GetPairNet(Track: IPCB_Track, TrackList: TInterfaceList): String;
@@ -1089,41 +1264,158 @@ begin
 end;
 
 // Selects all tracks on layer if only one layer was selected. Selects all on multilayer if multiple layers were selected
-function SelectAllTracks();
+// Every track on the board belonging to one of the given nets (all nets when
+// Nets is nil), skipping micro-segments. This replaces the old SelectAllTracks,
+// which grew the user's selection with repeated PCB:SelectNext calls until the
+// selected count stopped changing: that could wander into a neighbouring net
+// (it jumped from RBI-CAM1-D0 to HDMI0-D2), never settle, and give up with
+// "Timeout Exiting". It also leaves the user's selection untouched.
+function GetTracksOfNets(Nets: TStringList): TInterfaceList;
 var
-   i, maxTrack, StartLayerCnt, LayerCnt : Integer;
-   TempList : TInterfaceList;
+    Iterator  : IPCB_BoardIterator;
+    trk       : IPCB_Track;
+    TrackList : TInterfaceList;
 begin
-     maxTrack := 0;
-     i := 0;
+    TrackList := TInterfaceList.Create;
 
-     TempList := GetSelectedTrackList('');
-     StartLayerCnt := GetLayerCountFromTrackList(TempList);
+    Iterator := Board.BoardIterator_Create;
+    Iterator.AddFilter_ObjectSet(MkSet(eTrackObject));
+    Iterator.AddFilter_AllLayers;
+    Iterator.AddFilter_Method(eProcessAll);
 
-     While True Do
-     Begin
-          TempList := GetSelectedTrackList('');
-          If TempList <> NIL Then
-              Begin
-              LayerCnt := GetLayerCountFromTrackList(TempList);
+    trk := Iterator.FirstPCBObject;
+    while trk <> nil do
+    begin
+        if (trk.Net <> nil) and (trk.GetState_Length >= 2000) then   // skip micro-segments (0.2 mil)
+        begin
+            if (Nets = nil) or (Nets.IndexOf(trk.Net.Name) >= 0) then
+                TrackList.Add(trk);
+        end;
+        trk := Iterator.NextPCBObject;
+    end;
+    Board.BoardIterator_Destroy(Iterator);
 
-              If LayerCnt = StartLayerCnt Then
-              Begin
-                  If TempList.Count = maxTrack Then Break;
-                  If TempList.Count > maxTrack Then maxTrack := TempList.Count;
-              End;
-          End;
+    result := TrackList;
+end;
 
-          Client.SendMessage('PCB:SelectNext', 'SelectTopologyObjects = TRUE', 255, Client.CurrentView); // Iterate track selection
+// Number formatted to two decimals for messages (FloatToStr alone prints
+// single-precision noise like 7.85000038146973)
+function Fmt2(v: Double): String;
+begin
+    result := FloatToStr(Round(v * 100) / 100);
+end;
 
-          i := i + 1;
+// The gap the two runs are actually routed at on this layer, in mils: the
+// smallest edge-to-edge distance between any parallel, overlapping pair of
+// tracks. Returns -1 if the two nets never run side by side (e.g. single
+// escape stubs). Used in preference to the rule's preferred gap, which does
+// not match escape regions or a rule edited after routing.
+function MeasureDiffPairGap(TrackList1: TInterfaceList, TrackList2: TInterfaceList): Double;
+var
+    i, j: Integer;
+    t1, t2: IPCB_Track;
+    ux, uy, vx, vy, lenU, lenV, cosang, d: Double;
+    p1, p2, lo, hi, ox, oy: Double;
+    found: Boolean;
+begin
+    result := -1;
+    found := False;
+    for i := 0 to TrackList1.Count - 1 do
+    begin
+        t1 := TrackList1[i];
+        ux := CoordToMils(t1.x2) - CoordToMils(t1.x1);
+        uy := CoordToMils(t1.y2) - CoordToMils(t1.y1);
+        lenU := Sqrt(ux*ux + uy*uy);
+        if lenU < 0.01 then continue;
+        ux := ux / lenU;
+        uy := uy / lenU;
+        for j := 0 to TrackList2.Count - 1 do
+        begin
+            t2 := TrackList2[j];
+            vx := CoordToMils(t2.x2) - CoordToMils(t2.x1);
+            vy := CoordToMils(t2.y2) - CoordToMils(t2.y1);
+            lenV := Sqrt(vx*vx + vy*vy);
+            if lenV < 0.01 then continue;
+            cosang := abs(ux*vx + uy*vy) / lenV;
+            if cosang < 0.999 then continue;                 // not parallel
 
-          If i > 9 Then
-          Begin
-              ShowMessage('Timeout Exiting');
-              Exit;
-          End;
-     End;
+            // Must overlap along the track direction, otherwise end-to-end
+            // tracks on the same line would look like a tiny "gap"
+            ox := CoordToMils(t2.x1) - CoordToMils(t1.x1);
+            oy := CoordToMils(t2.y1) - CoordToMils(t1.y1);
+            p1 := ox*ux + oy*uy;
+            ox := CoordToMils(t2.x2) - CoordToMils(t1.x1);
+            oy := CoordToMils(t2.y2) - CoordToMils(t1.y1);
+            p2 := ox*ux + oy*uy;
+            if p1 < p2 then
+            begin
+                lo := p1; hi := p2;
+            end
+            else
+            begin
+                lo := p2; hi := p1;
+            end;
+            if (hi <= 0) or (lo >= lenU) then continue;
+
+            d := CoordToMils(Board.PrimPrimDistance(t1, t2));
+            if (not found) or (d < result) then
+            begin
+                result := d;
+                found := True;
+            end;
+        end;
+    end;
+end;
+
+// Makes Altium recompute a net's cached lengths (the PCB panel Signal Length
+// and what the Matched Length rule checks) after a script has changed its
+// tracks. Interactive edits trigger this on their own; script edits do not,
+// so the cached values stayed stale until an undo/redo forced a rebuild.
+// Every mechanism the API exposes is used: connectivity invalidation, the
+// connectivity graph (which is what the pad-to-pad signal path comes from)
+// and the net's own rebuild.
+procedure RefreshNetLengths(Net: IPCB_Net);
+var
+    Graph: IPCB_ConnectivityGraph;
+begin
+    if Net = nil then exit;
+    Net.ConnectivelyInValidate;
+    Board.ConnectivelyValidateNets;
+    Graph := Board.GetCurrentConnectivityGraph;
+    if Graph <> nil then Graph.RebuildNet(Net);
+    Net.Rebuild;
+end;
+
+// Refreshes the cached lengths of every net touched by the selected tracks,
+// arcs and vias. Run this on its own if lengths ever look stale after an
+// edit; it changes nothing on the board.
+procedure RefreshSelectedNetLengths;
+var
+    i: Integer;
+    Prim: IPCB_Primitive;
+    Nets: TInterfaceList;
+begin
+    Board := PCBServer.GetCurrentPCBBoard;
+    if Board = nil then exit;
+
+    // Collect each net once
+    Nets := TInterfaceList.Create;
+    for i := 0 to Board.SelectecObjectCount - 1 do
+    begin
+        Prim := Board.SelectecObject[i];
+        if (Prim.ObjectId = eTrackObject) or (Prim.ObjectId = eArcObject) or (Prim.ObjectId = eViaObject) then
+        begin
+            if (Prim.Net <> nil) and (Nets.IndexOf(Prim.Net) < 0) then Nets.Add(Prim.Net);
+        end;
+    end;
+
+    for i := 0 to Nets.Count - 1 do
+        RefreshNetLengths(Nets[i]);
+
+    Board.SetState_DocumentHasChanged;
+    Board.ViewManager_FullUpdate;
+    ShowMessage('Lengths refreshed for ' + IntToStr(Nets.Count) + ' net(s).');
+    Nets.Free;
 end;
 
 function RunNoGUI;
@@ -1142,6 +1434,11 @@ var
    shortLen, side_len, run_len, flat_len : Double;
    AllTracksList, TrackList1, TrackList2, ShortTrkList, LongTrkList, DiffList, RuleList: TInterfaceList;
    layerName, pairNet1, pairNet2, resultTrk1, resultTrk2, resultMsg: String;
+   netIdx, pairedCnt: Integer;
+   bend1, bend2, measuredGap: Double;
+   SkipList, AllNets: TStringList;
+   BoardTracks: TInterfaceList;
+   Remaining1, LayerTracks2: TInterfaceList;
    StartTime, EndTime, DeltaTime: TDateTime;
    smart_place: Boolean;
    DiffPair: IPCB_DifferentialPair;
@@ -1164,6 +1461,7 @@ begin
    end;
 
    ResultList := TStringList.Create;
+   SkipList := TStringList.Create;   // layers/pairs skipped, reported once at the end
    resultMsg := '';
 
    NetList := TStringList.Create;
@@ -1190,9 +1488,20 @@ begin
 
    DiffList := GetDiffPairList(NetList);
 
-   SelectAllTracks();
-
-   AllTracksList := GetSelectedTrackList(''); // Pass empty string to get all nets
+   // Every track of the selected nets and of their diff pair partners, taken
+   // straight from the board by net name (see GetTracksOfNets)
+   AllNets := TStringList.Create;
+   AllNets.Sorted := True;
+   AllNets.Duplicates := dupIgnore;
+   AllNets.AddStrings(NetList);
+   for i := 0 to DiffList.Count - 1 do
+   begin
+       DiffPair := DiffList[i];
+       AllNets.Add(DiffPair.PositiveNet.Name);
+       AllNets.Add(DiffPair.NegativeNet.Name);
+   end;
+   AllTracksList := GetTracksOfNets(AllNets);
+   AllNets.Free;
 
    // Iterate Nets
    while NetList.Count > 0 do
@@ -1209,17 +1518,52 @@ begin
            layerName := LayerList.Get(layer_n);
 
            // Get track lists for given layer & net for each of the diff pair
-           TrackList1 := FilterTrackList(AllTracksList, pairNet1, layerName);
+           Remaining1 := FilterTrackList(AllTracksList, pairNet1, layerName);
            if pairNet2 = '' then
            begin
-               pairNet2 := GetPairNet(TrackList1[0], AllTracksList); // Don't execute for every layer
+               // No diff pair object names a partner for this net: take the
+               // nearest other net on the board as its partner and pull that
+               // net's tracks in as well. Done once per pair, not per layer.
+               BoardTracks := GetTracksOfNets(nil);
+               pairNet2 := GetPairNet(Remaining1[0], BoardTracks);
+               if pairNet2 <> '' then
+               begin
+                   for i := 0 to BoardTracks.Count - 1 do
+                   begin
+                       if BoardTracks[i].Net.Name = pairNet2 then AllTracksList.Add(BoardTracks[i]);
+                   end;
+               end;
+               BoardTracks.Free;
            end;
 
-           TrackList2 := FilterTrackList(AllTracksList, pairNet2, layerName);
+           LayerTracks2 := FilterTrackList(AllTracksList, pairNet2, layerName);
 
-           // SORT Tracks in track lists
-           TrackList1 := SortTrackList(TrackList1);
-           TrackList2 := SortTrackList(TrackList2);
+           // Nothing to length-match if the partner net has no tracks on this
+           // layer; skip it rather than indexing an empty list below
+           if (pairNet2 = '') or (LayerTracks2.Count = 0) then
+           begin
+               if pairNet2 = '' then
+                   SkipList.Add(pairNet1 + ': could not find its partner net.')
+               else
+                   SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': no tracks found for ' + pairNet2 + '.');
+               continue;
+           end;
+
+           // A net can have several separate runs on one layer (it leaves and
+           // comes back through vias). The old code sorted one run and silently
+           // dropped the rest, so their corners were never compensated. Handle
+           // each connected run on its own: SortTrackList pulls one run out of
+           // Remaining1 per call, and the matching partner run is found by
+           // proximity.
+           while Remaining1.Count > 0 do
+           begin
+           TrackList1 := SortTrackList(Remaining1);
+           TrackList2 := GetRunAlongside(TrackList1, LayerTracks2);
+           if TrackList2.Count = 0 then
+           begin
+               SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': no ' + pairNet2 + ' tracks found next to one of the ' + pairNet1 + ' runs.');
+               continue;
+           end;
 
            // If the last track is closer than the first track, reverse order
            if Board.PrimPrimDistance(TrackList1[0], TrackList2[0]) > Board.PrimPrimDistance(TrackList1[0], TrackList2[TrackList2.Count-1]) then
@@ -1227,17 +1571,52 @@ begin
               TrackList2 := CopyList(TrackList2, True); // Copy in reverse order
            end;
 
-           //gap := GetDiffPairGap(TrackList1, TrackList2);
+           // Width and gap from the diff pair routing rule, if one applies
            DiffRule := GetDiffPairRuleForTrack(RuleList, TrackList1[0]);
-           width := CoordToMils(DiffRule.PreferedWidth[TrackList1[0].Layer]);
-           gap := CoordToMils(DiffRule.PreferedGap[TrackList1[0].Layer]);
+           if DiffRule <> nil then
+           begin
+               width := CoordToMils(DiffRule.PreferedWidth[TrackList1[0].Layer]);
+               gap := CoordToMils(DiffRule.PreferedGap[TrackList1[0].Layer]);
+           end
+           else
+           begin
+               width := CoordToMils(TrackList1[0].Width);
+               gap := -1;
+           end;
 
-           // Get overall bend on layer for diff pair
-           trkBend := GetDiffPairBend(TrackList1, TrackList2, gap);
+           // Prefer the gap the pair is actually routed at on this layer:
+           // escape regions run wider than the rule, and a rule edited after
+           // routing does not match either. The rule value is only a fallback.
+           measuredGap := MeasureDiffPairGap(TrackList1, TrackList2);
+           if measuredGap < 0 then
+           begin
+               // The two nets never run side by side here (e.g. single escape
+               // stubs), so there is no coupled length to compensate
+               if (TrackList1.Count > 1) or (TrackList2.Count > 1) then
+                   SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': the two nets never run parallel on this layer, nothing to compensate.');
+               continue;
+           end;
+           if (gap > 0) and (abs(measuredGap - gap) > 0.5) then
+               SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': routed at a ' + Fmt2(measuredGap) +
+                            ' mil gap where the rule says ' + Fmt2(gap) + ' mils; used the routed gap.');
+           gap := measuredGap;
+
+           // Get overall bend on layer for diff pair. If it cannot be worked
+           // out, skip this layer (and say why at the end) rather than abandon
+           // every remaining pair and layer
+           trkBend := GetDiffPairBend(TrackList1, TrackList2, gap, bend1, bend2, pairedCnt);
            if trkBend = -1 then
            begin
-               ShowMessage('Error getting differential pair bend. Exiting.');
-               exit;
+               if pairedCnt = 0 then
+                   SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': no tracks pair up at the ' + Fmt2(gap) +
+                                ' mil gap, nothing to compensate.')
+               else if abs(bend1 + bend2) < 1 then
+                   SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': the two sides bend in opposite directions (' +
+                                Fmt2(bend1) + ' vs ' + Fmt2(bend2) + ' deg), a pitch change rather than a coupled bend; nothing to compensate.')
+               else
+                   SkipList.Add(pairNet1 + ' / ' + pairNet2 + ' on ' + layerName + ': the two sides bend by different amounts (' +
+                                Fmt2(bend1) + ' vs ' + Fmt2(bend2) + ' deg). Try Route > Retrace Selected on the pair and run again.');
+               continue;
            end;
            bumpsNeeded := Round(abs(trkBend)/45)*2; // Number of bumps to match length
 
@@ -1293,6 +1672,11 @@ begin
 
                PCBServer.PostProcess;
 
+               // Make both nets recompute their cached lengths now that their
+               // tracks have changed (see RefreshNetLengths)
+               RefreshNetLengths(TrackList1[0].Net);
+               RefreshNetLengths(TrackList2[0].Net);
+
                // Get new lengths
                if REPORT_LENGTHS then
                begin
@@ -1314,10 +1698,18 @@ begin
            end; // End if bumpsNeeded > 0
 
            TrackList1.Clear; TrackList2.Clear;
+           end; // End of runs on this layer
         end; // End For Loop
         
-        NetList.Delete(NetList.IndexOf(pairNet1));
-        NetList.Delete(NetList.IndexOf(pairNet2));
+        // Remove both nets of the pair from the to-do list. pairNet1 is always
+        // present (it was taken from NetList), but pairNet2 may not be: the
+        // partner net is missing from NetList when only one side of the pair
+        // was selected, or when it had to be found by proximity in GetPairNet.
+        // Deleting at IndexOf = -1 raised "List index out of bounds (-1)".
+        netIdx := NetList.IndexOf(pairNet1);
+        if netIdx >= 0 then NetList.Delete(netIdx);
+        netIdx := NetList.IndexOf(pairNet2);
+        if netIdx >= 0 then NetList.Delete(netIdx);
 
         if RunningGUI then
         begin
@@ -1327,6 +1719,10 @@ begin
         
    end; // End While
 
+   // Final board-level pass so the PCB panel and the Matched Length rule see
+   // the refreshed net lengths
+   Board.ConnectivelyValidateNets;
+   Board.SetState_DocumentHasChanged;
    Board.ViewManager_FullUpdate;
 
    EndTime := GetTime();
@@ -1341,6 +1737,18 @@ begin
        end;
        ShowMessage(resultMsg);
    end;
+
+   // One summary of anything worth knowing instead of a popup per layer
+   if SkipList.Count > 0 then
+   begin
+       resultMsg := 'Notes from this run (' + IntToStr(SkipList.Count) + '):' + NEWLINECODE + NEWLINECODE;
+       for i:=0 to SkipList.Count-1 do
+       begin
+           resultMsg := resultMsg + SkipList[i] + NEWLINECODE;
+       end;
+       ShowMessage(resultMsg);
+   end;
+   SkipList.Free;
 
    if not RunningGUI then ShowMessage('Script Complete.');
 end;
