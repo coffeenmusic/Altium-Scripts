@@ -909,8 +909,8 @@ Var
     Pad        : IPCB_Pad;
     netName    : String;
     otherNames : TStringList;
-    otherX     : TList;
-    otherY     : TList;
+    otherX     : TStringList;   // pad coords kept as text: a TList holds pointers
+    otherY     : TStringList;   // and overflows on 64-bit when a coord is negative
     pXc, pYc   : Integer;
     foundP     : Boolean;
     pol0, pol1 : Integer;
@@ -923,8 +923,8 @@ Begin
     foundP := False;
 
     otherNames := TStringList.Create;
-    otherX := TList.Create;
-    otherY := TList.Create;
+    otherX := TStringList.Create;
+    otherY := TStringList.Create;
 
     GrpIter := Cmp.GroupIterator_Create;
     GrpIter.SetState_FilterAll;
@@ -948,8 +948,8 @@ Begin
                 If otherNames.IndexOf(netName) = -1 Then
                 Begin
                     otherNames.Add(netName);
-                    otherX.Add(Pad.X);
-                    otherY.Add(Pad.Y);
+                    otherX.Add(IntToStr(Pad.X));
+                    otherY.Add(IntToStr(Pad.Y));
                 End;
             End;
         End;
@@ -971,10 +971,8 @@ Begin
         Else
         Begin
             // Ambiguous names (e.g. auto-named NetL1_2): use pad geometry
-            d0 := Abs(CoordToMils(otherX.Items[0]) - CoordToMils(pXc)) +
-                  Abs(CoordToMils(otherY.Items[0]) - CoordToMils(pYc));
-            d1 := Abs(CoordToMils(otherX.Items[1]) - CoordToMils(pXc)) +
-                  Abs(CoordToMils(otherY.Items[1]) - CoordToMils(pYc));
+            d0 := Abs(StrToFloat(otherX[0]) - pXc) + Abs(StrToFloat(otherY[0]) - pYc);
+            d1 := Abs(StrToFloat(otherX[1]) - pXc) + Abs(StrToFloat(otherY[1]) - pYc);
 
             If d0 <= d1 Then idxP := 0
             Else idxP := 1;
