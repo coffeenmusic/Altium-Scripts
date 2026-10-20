@@ -1,24 +1,27 @@
 {..............................................................................}
 { Summary   Assembly Auto Placer                                               }
 {                                                                              }
-{           Rotates, resizes and centres the component designators on the      }
+{           Rotates, resizes and places the component designators on the       }
 {           Top Assembly and Bottom Assembly layers so that each one sits      }
 {           inside its component's assembly outline:                           }
-{             - Orientation follows the outline's longer side. Horizontal      }
-{               text has its bottom facing down. Vertical text has its bottom  }
-{               facing left and its top facing right. Bottom assembly text is  }
-{               mirrored, so it is oriented as seen from the bottom of the     }
-{               board.                                                         }
-{             - The text is scaled to the largest size that fits inside the    }
-{               outline with the requested padding, then centred on it.        }
+{             - The text runs along the outline's longer side, at the part's   }
+{               angle. Horizontal text has its bottom facing down. Vertical    }
+{               text has its bottom facing left and its top facing right.      }
+{               Slanted text reads whichever of those two ways is nearer.      }
+{               Bottom assembly text is mirrored, so it is oriented as seen    }
+{               from the bottom of the board.                                  }
+{             - The text is made as large as fits inside the outline with the  }
+{               requested padding, clear of everything else drawn inside it   }
+{               (pin 1 marks, cathode bands, notches, keys, notes).            }
 {             - Text in Frame mode is switched to String mode.                 }
 {                                                                              }
 {           The outline is the footprint's geometry on the assembly layer.     }
 {           Connected primitives are grouped, and groups much smaller than     }
-{           the body outline (pin 1 dots and arrows) are ignored, so a mark    }
-{           outside the body does not pull the text off centre. Round          }
-{           outlines are fitted as circles, and components at odd angles       }
-{           (e.g. 45 deg) are fitted inside their rotated outline.             }
+{           the body outline (pin 1 dots and arrows) are left out of it, so    }
+{           a mark outside the body does not shift the text. Round outlines    }
+{           are fitted as circles. The text is centred unless something        }
+{           inside the outline is in the way; then the spot that allows the    }
+{           largest text is searched for.                                      }
 {                                                                              }
 {           The assembly layers are the mechanical layers named like "Top      }
 {           Assembly" and "Bottom Assembly". Each layer is processed on its    }
@@ -28,7 +31,7 @@
 {                                                                              }
 { Usage:    Run the Run procedure to launch the dialog                         }
 {                                                                              }
-{ Version:  2.0                                                                }
+{ Version:  3.0                                                                }
 { Created:  2026                                                               }
 {..............................................................................}
 
@@ -55,11 +58,14 @@ Type
   End;
 
 Const
-    SCRIPT_REV      = 'rev 2';
+    SCRIPT_REV      = 'rev 3';
     STROKE_RATIO    = 0.125; // stroke font line width as a fraction of text height
     MARKER_FRACTION = 0.3;   // outline groups smaller than this fraction of the largest are marks
     JOIN_TOL        = 0.5;   // mils: line ends this close belong to the same outline group
     SQUARE_TOL      = 0.01;  // sides within 1% count as square; square outlines get horizontal text
+    CENTRE_KEEP     = 0.97;  // keep the text centred if things inside the outline cost it under 3% of its size
+    SEARCH_GRID     = 16;    // spots tried across the outline (per side) when the centre is blocked
+    ARC_STEP        = 15;    // degrees per straight piece when an arc is an obstacle
 
 Var
     FormAssemblyAutoPlacer : TFormAssemblyAutoPlacer;
@@ -67,11 +73,13 @@ Var
     TopAsmLayer : TLayer;   // 0 when the board has no top assembly layer
     BotAsmLayer : TLayer;
 
-    // Outline primitives of the component being processed. Values are mils
-    // stored as text: variant integer coordinates overflow when multiplied.
+    // Primitives of the component being processed, on the assembly layer.
+    // Values are mils stored as text: variant integer coordinates overflow
+    // when multiplied.
     //   'T' track: V1..V4 = x1, y1, x2, y2
     //   'A' arc:   V1..V5 = centre x, centre y, radius, start angle, sweep
     //   'B' box:   V1..V4 = left, bottom, right, top (fills and regions)
+    //   'X' text:  V1..V4 = left, bottom, right, top (other text, never outline)
     PrimKind  : TStringList;
     PrimV1, PrimV2, PrimV3, PrimV4, PrimV5 : TStringList;
     PrimWidth : TStringList;
@@ -79,15 +87,32 @@ Var
     PrimGroup : TStringList;  // group root of each primitive
     PrimKeep  : TStringList;  // '1' when the primitive is part of the body outline
 
+    // Everything the text must keep clear of, as straight pieces in the
+    // outline frame (mils): outline, marks, bands, edges of other text.
+    // Boxes that are not outline are also kept in board coordinates so that a
+    // text centre inside one is refused
+    ObsX0, ObsY0, ObsX1, ObsY1 : TStringList;
+    ObsClear   : TStringList;  // half the line width
+    ObsOutline : TStringList;  // '1' for pieces of the body outline
+    ObsBoxL, ObsBoxB, ObsBoxR, ObsBoxT : TStringList;
+
     // Results of the helpers below (DelphiScript functions return one value)
     BoxX1, BoxY1, BoxX2, BoxY2     : Double;  // bounding box in a rotated frame, mils
     TextX1, TextY1, TextX2, TextY2 : Double;  // text bounding box, mils
+    FrameX, FrameY, WorldX, WorldY : Double;  // results of ToFrame and ToWorld
     OutlineIsCircle : Boolean;
     OutlineCX, OutlineCY : Double;            // outline centre, mils
-    OutlineAngle    : Double;                 // frame angle of a rectangular outline, degrees
+    OutlineAngle    : Double;                 // angle of the outline frame's x axis, degrees
     OutlineHalfA    : Double;                 // half size along the frame x axis, inside edge, mils
     OutlineHalfB    : Double;                 // half size along the frame y axis, inside edge, mils
     OutlineRadius   : Double;                 // inside radius of a round outline, mils
+    TextHalfA       : Double;                 // text half size along the frame x axis, mils
+    TextHalfB       : Double;                 // text half size along the frame y axis, mils
+    TextPad         : Double;                 // clearance around the text, mils
+    BestX, BestY    : Double;                 // chosen text centre in the outline frame, mils
+    BestScale       : Double;                 // how much the text can grow there
+    BestDist        : Double;                 // distance of that centre from the outline centre
+    MaxScale        : Double;                 // largest growth found anywhere
 
 Implementation
 
@@ -215,7 +240,7 @@ Begin
 End;
 
 {..............................................................................}
-{ Outline primitives                                                           }
+{ Small helpers                                                                }
 {..............................................................................}
 
 Function NormalizeDeg(A : Double) : Double;
@@ -247,21 +272,35 @@ Begin
     Result := StrToFloat(List.Strings[I]);
 End;
 
+{..............................................................................}
+{ Primitive lists                                                              }
+{..............................................................................}
+
 Procedure CreatePrimLists(Dummy : Integer);
 Begin
-    PrimKind  := TStringList.Create;
-    PrimV1    := TStringList.Create;
-    PrimV2    := TStringList.Create;
-    PrimV3    := TStringList.Create;
-    PrimV4    := TStringList.Create;
-    PrimV5    := TStringList.Create;
-    PrimWidth := TStringList.Create;
-    PrimEndX0 := TStringList.Create;
-    PrimEndY0 := TStringList.Create;
-    PrimEndX1 := TStringList.Create;
-    PrimEndY1 := TStringList.Create;
-    PrimGroup := TStringList.Create;
-    PrimKeep  := TStringList.Create;
+    PrimKind   := TStringList.Create;
+    PrimV1     := TStringList.Create;
+    PrimV2     := TStringList.Create;
+    PrimV3     := TStringList.Create;
+    PrimV4     := TStringList.Create;
+    PrimV5     := TStringList.Create;
+    PrimWidth  := TStringList.Create;
+    PrimEndX0  := TStringList.Create;
+    PrimEndY0  := TStringList.Create;
+    PrimEndX1  := TStringList.Create;
+    PrimEndY1  := TStringList.Create;
+    PrimGroup  := TStringList.Create;
+    PrimKeep   := TStringList.Create;
+    ObsX0      := TStringList.Create;
+    ObsY0      := TStringList.Create;
+    ObsX1      := TStringList.Create;
+    ObsY1      := TStringList.Create;
+    ObsClear   := TStringList.Create;
+    ObsOutline := TStringList.Create;
+    ObsBoxL    := TStringList.Create;
+    ObsBoxB    := TStringList.Create;
+    ObsBoxR    := TStringList.Create;
+    ObsBoxT    := TStringList.Create;
 End;
 
 Procedure ClearPrims(Dummy : Integer);
@@ -281,6 +320,20 @@ Begin
     PrimKeep.Clear;
 End;
 
+Procedure ClearObstacles(Dummy : Integer);
+Begin
+    ObsX0.Clear;
+    ObsY0.Clear;
+    ObsX1.Clear;
+    ObsY1.Clear;
+    ObsClear.Clear;
+    ObsOutline.Clear;
+    ObsBoxL.Clear;
+    ObsBoxB.Clear;
+    ObsBoxR.Clear;
+    ObsBoxT.Clear;
+End;
+
 Procedure FreePrimLists(Dummy : Integer);
 Begin
     PrimKind.Free;
@@ -296,6 +349,16 @@ Begin
     PrimEndY1.Free;
     PrimGroup.Free;
     PrimKeep.Free;
+    ObsX0.Free;
+    ObsY0.Free;
+    ObsX1.Free;
+    ObsY1.Free;
+    ObsClear.Free;
+    ObsOutline.Free;
+    ObsBoxL.Free;
+    ObsBoxB.Free;
+    ObsBoxR.Free;
+    ObsBoxT.Free;
 End;
 
 Procedure AddPrim(Kind : String; V1, V2, V3, V4, V5, W, EX0, EY0, EX1, EY1 : Double);
@@ -348,6 +411,21 @@ Begin
                 0, 0, 0, 0, 0);
     End;
 End;
+
+{ Stores another text on the layer (a pin 1 label, a note) as a box the
+  designator must keep clear of. It is never part of the outline }
+Procedure AddTextObstacle(Txt : IPCB_Text);
+Var
+    Rect : TCoordRect;
+Begin
+    Rect := Txt.BoundingRectangle;
+    AddPrim('X', Rect.Left / 10000, Rect.Bottom / 10000, Rect.Right / 10000, Rect.Top / 10000, 0,
+            0, 0, 0, 0, 0);
+End;
+
+{..............................................................................}
+{ Outline                                                                      }
+{..............................................................................}
 
 { True for tracks and open arcs, which can join other primitives end to end }
 Function PrimHasEnds(I : Integer) : Boolean;
@@ -446,7 +524,7 @@ Begin
         AddPointToBox(ListFloat(PrimV1, I), ListFloat(PrimV2, I), C, S);
         AddPointToBox(ListFloat(PrimV3, I), ListFloat(PrimV4, I), C, S);
     End
-    Else If Kind = 'B' Then
+    Else If (Kind = 'B') Or (Kind = 'X') Then
     Begin
         AddPointToBox(ListFloat(PrimV1, I), ListFloat(PrimV2, I), C, S);
         AddPointToBox(ListFloat(PrimV3, I), ListFloat(PrimV2, I), C, S);
@@ -475,7 +553,7 @@ End;
 
 { Marks the primitives that belong to the body outline: every group at least
   MARKER_FRACTION the size of the largest group. Smaller groups are pin 1
-  marks and the like }
+  marks and the like. Other text is never outline }
 Procedure MarkOutlinePrims(Dummy : Integer);
 Var
     I, J, N   : Integer;
@@ -490,7 +568,7 @@ Begin
     For I := 0 To N - 1 Do
     Begin
         Size := 0;
-        If StrToInt(PrimGroup.Strings[I]) = I Then
+        If (StrToInt(PrimGroup.Strings[I]) = I) And (PrimKind.Strings[I] <> 'X') Then
         Begin
             ResetBox(0);
             For J := 0 To N - 1 Do
@@ -505,7 +583,8 @@ Begin
     PrimKeep.Clear;
     For I := 0 To N - 1 Do
     Begin
-        If ListFloat(GroupSize, StrToInt(PrimGroup.Strings[I])) >= MARKER_FRACTION * Biggest Then
+        If (PrimKind.Strings[I] <> 'X') And
+           (ListFloat(GroupSize, StrToInt(PrimGroup.Strings[I])) >= MARKER_FRACTION * Biggest) Then
             PrimKeep.Add('1')
         Else
             PrimKeep.Add('0');
@@ -518,7 +597,7 @@ End;
   Outline* variables. Returns False when there is no usable outline }
 Function AnalyseOutline(CompRotation : Double) : Boolean;
 Var
-    I, N, K, First : Integer;
+    I, N, K, First, Kept : Integer;
     HalfW, W       : Double;
     Offset, Angle  : Double;
     Area, BestArea : Double;
@@ -530,6 +609,11 @@ Begin
 
     GroupPrims(0);
     MarkOutlinePrims(0);
+
+    Kept := 0;
+    For I := 0 To N - 1 Do
+        If PrimKeep.Strings[I] = '1' Then Inc(Kept);
+    If Kept = 0 Then Exit;
 
     // Padding is measured from the inside edge of the outline line
     HalfW := -1;
@@ -560,6 +644,7 @@ Begin
 
     If OutlineIsCircle Then
     Begin
+        OutlineAngle  := 0;
         OutlineCX     := ListFloat(PrimV1, First);
         OutlineCY     := ListFloat(PrimV2, First);
         OutlineRadius := ListFloat(PrimV3, First) - HalfW;
@@ -609,22 +694,367 @@ Begin
 End;
 
 {..............................................................................}
+{ Obstacles                                                                    }
+{..............................................................................}
+
+{ Board point (mils) to the outline frame: origin at the outline centre, x
+  axis along OutlineAngle. Result in FrameX, FrameY }
+Procedure ToFrame(X, Y : Double);
+Var
+    C, S, DX, DY : Double;
+Begin
+    C := Cos(Radians(OutlineAngle));
+    S := Sin(Radians(OutlineAngle));
+    DX := X - OutlineCX;
+    DY := Y - OutlineCY;
+    FrameX := DX * C + DY * S;
+    FrameY := DY * C - DX * S;
+End;
+
+{ Outline frame point back to the board. Result in WorldX, WorldY }
+Procedure ToWorld(X, Y : Double);
+Var
+    C, S : Double;
+Begin
+    C := Cos(Radians(OutlineAngle));
+    S := Sin(Radians(OutlineAngle));
+    WorldX := OutlineCX + X * C - Y * S;
+    WorldY := OutlineCY + X * S + Y * C;
+End;
+
+{ Adds a straight piece (board coordinates, mils) to the obstacles }
+Procedure AddObstacle(X0, Y0, X1, Y1, Gap : Double; IsOutline : Boolean);
+Var
+    FX0, FY0 : Double;
+Begin
+    ToFrame(X0, Y0);
+    FX0 := FrameX;
+    FY0 := FrameY;
+    ToFrame(X1, Y1);
+    ObsX0.Add(FloatToStr(FX0));
+    ObsY0.Add(FloatToStr(FY0));
+    ObsX1.Add(FloatToStr(FrameX));
+    ObsY1.Add(FloatToStr(FrameY));
+    ObsClear.Add(FloatToStr(Gap));
+    If IsOutline Then ObsOutline.Add('1') Else ObsOutline.Add('0');
+End;
+
+{ Turns every primitive on the layer into obstacle pieces in the outline
+  frame. Arcs become straight pieces of at most ARC_STEP degrees }
+Procedure BuildObstacles(Dummy : Integer);
+Var
+    I, K, Pieces : Integer;
+    IsOutline : Boolean;
+    Kind : String;
+    CX, CY, R, StartA, Sweep, A0, A1, HalfW : Double;
+    BL, BB, BR, BT : Double;
+Begin
+    ClearObstacles(0);
+    For I := 0 To PrimKind.Count - 1 Do
+    Begin
+        Kind := PrimKind.Strings[I];
+        IsOutline := (PrimKeep.Strings[I] = '1');
+        HalfW := ListFloat(PrimWidth, I) / 2;
+        If Kind = 'T' Then
+            AddObstacle(ListFloat(PrimV1, I), ListFloat(PrimV2, I), ListFloat(PrimV3, I), ListFloat(PrimV4, I),
+                        HalfW, IsOutline)
+        Else If Kind = 'A' Then
+        Begin
+            CX     := ListFloat(PrimV1, I);
+            CY     := ListFloat(PrimV2, I);
+            R      := ListFloat(PrimV3, I);
+            StartA := ListFloat(PrimV4, I);
+            Sweep  := ListFloat(PrimV5, I);
+            Pieces := Trunc(Sweep / ARC_STEP) + 1;
+            For K := 0 To Pieces - 1 Do
+            Begin
+                A0 := StartA + Sweep * K / Pieces;
+                A1 := StartA + Sweep * (K + 1) / Pieces;
+                AddObstacle(CX + R * Cos(Radians(A0)), CY + R * Sin(Radians(A0)),
+                            CX + R * Cos(Radians(A1)), CY + R * Sin(Radians(A1)), HalfW, IsOutline);
+            End;
+        End
+        Else
+        Begin
+            BL := ListFloat(PrimV1, I);
+            BB := ListFloat(PrimV2, I);
+            BR := ListFloat(PrimV3, I);
+            BT := ListFloat(PrimV4, I);
+            AddObstacle(BL, BB, BR, BB, 0, IsOutline);
+            AddObstacle(BR, BB, BR, BT, 0, IsOutline);
+            AddObstacle(BR, BT, BL, BT, 0, IsOutline);
+            AddObstacle(BL, BT, BL, BB, 0, IsOutline);
+            // A filled mark or another text: the text may not sit inside it
+            If Not IsOutline Then
+            Begin
+                ObsBoxL.Add(FloatToStr(BL));
+                ObsBoxB.Add(FloatToStr(BB));
+                ObsBoxR.Add(FloatToStr(BR));
+                ObsBoxT.Add(FloatToStr(BT));
+            End;
+        End;
+    End;
+End;
+
+{ Smallest growth factor at which the text box, centred at CX, CY in the
+  outline frame, comes within Gap mils of the piece X0,Y0-X1,Y1. At factor F
+  the box reaches TextHalfA * F along x and TextHalfB * F along y. Along the
+  piece that distance is piecewise linear, so its minimum is at one of the
+  break points tried here: the ends, where x or y crosses the centre, and
+  where the x and y limits are reached together }
+Function SegTouch(X0, Y0, X1, Y1, CX, CY, Gap : Double) : Double;
+Var
+    DX, DY, VX, VY, S, Den, F : Double;
+    K, SX, SY : Integer;
+Begin
+    DX := X0 - CX;
+    DY := Y0 - CY;
+    VX := X1 - X0;
+    VY := Y1 - Y0;
+    Result := 1E12;
+    For K := 0 To 7 Do
+    Begin
+        S := -1;
+        If K = 0 Then
+            S := 0
+        Else If K = 1 Then
+            S := 1
+        Else If K = 2 Then
+        Begin
+            If VX <> 0 Then S := -DX / VX;
+        End
+        Else If K = 3 Then
+        Begin
+            If VY <> 0 Then S := -DY / VY;
+        End
+        Else
+        Begin
+            If (K = 4) Or (K = 5) Then SX := 1 Else SX := -1;
+            If (K = 4) Or (K = 6) Then SY := 1 Else SY := -1;
+            Den := SX * VX * TextHalfB - SY * VY * TextHalfA;
+            If Den <> 0 Then
+                S := (SY * DY * TextHalfA - SX * DX * TextHalfB + Gap * (TextHalfB - TextHalfA)) / Den;
+        End;
+        If (S >= 0) And (S <= 1) Then
+        Begin
+            F := MaxF((Abs(DX + S * VX) - Gap) / TextHalfA, (Abs(DY + S * VY) - Gap) / TextHalfB);
+            If F < Result Then Result := F;
+        End;
+    End;
+End;
+
+{ Largest growth factor for a text box centred at CX, CY (outline frame): it
+  must stay inside the outline less the padding and keep the padding clear of
+  every obstacle. 0 when nothing fits there }
+Function ScaleAt(CX, CY : Double) : Double;
+Var
+    I : Integer;
+    P, Q, R, F : Double;
+Begin
+    Result := 0;
+    If OutlineIsCircle Then
+    Begin
+        // Box corner on the circle: (|CX| + a F)^2 + (|CY| + b F)^2 = R^2
+        R := OutlineRadius - TextPad;
+        If R <= 0 Then Exit;
+        P := Abs(CX) * TextHalfA + Abs(CY) * TextHalfB;
+        Q := TextHalfA * TextHalfA + TextHalfB * TextHalfB;
+        F := P * P - Q * (CX * CX + CY * CY - R * R);
+        If F < 0 Then Exit;
+        F := (Sqrt(F) - P) / Q;
+    End
+    Else
+        F := MinF((OutlineHalfA - TextPad - Abs(CX)) / TextHalfA,
+                  (OutlineHalfB - TextPad - Abs(CY)) / TextHalfB);
+    If F <= 0 Then Exit;
+
+    // Not on top of another text or a filled mark
+    ToWorld(CX, CY);
+    For I := 0 To ObsBoxL.Count - 1 Do
+        If (WorldX > ListFloat(ObsBoxL, I) - TextPad) And (WorldX < ListFloat(ObsBoxR, I) + TextPad) And
+           (WorldY > ListFloat(ObsBoxB, I) - TextPad) And (WorldY < ListFloat(ObsBoxT, I) + TextPad) Then
+            Exit;
+
+    // A round outline is already covered exactly by the circle above; only
+    // things drawn inside it are obstacles
+    For I := 0 To ObsX0.Count - 1 Do
+    Begin
+        If OutlineIsCircle Then
+            If ObsOutline.Strings[I] = '1' Then Continue;
+        F := MinF(F, SegTouch(ListFloat(ObsX0, I), ListFloat(ObsY0, I), ListFloat(ObsX1, I), ListFloat(ObsY1, I),
+                             CX, CY, TextPad + ListFloat(ObsClear, I)));
+        If F <= 0 Then Exit;
+    End;
+    Result := F;
+End;
+
+{ True when a ray from CX, CY (outline frame) in direction Dir (0 +x, 1 -x,
+  2 +y, 3 -y) crosses a piece of the body outline }
+Function RayHits(CX, CY : Double; Dir : Integer) : Boolean;
+Var
+    I : Integer;
+    X0, Y0, X1, Y1, P : Double;
+Begin
+    Result := True;
+    For I := 0 To ObsX0.Count - 1 Do
+    Begin
+        If ObsOutline.Strings[I] <> '1' Then Continue;
+        X0 := ListFloat(ObsX0, I);
+        Y0 := ListFloat(ObsY0, I);
+        X1 := ListFloat(ObsX1, I);
+        Y1 := ListFloat(ObsY1, I);
+        If Dir < 2 Then
+        Begin
+            If (Y0 <> Y1) And ((Y0 - CY) * (Y1 - CY) <= 0) Then
+            Begin
+                P := X0 + (CY - Y0) * (X1 - X0) / (Y1 - Y0);
+                If ((Dir = 0) And (P > CX)) Or ((Dir = 1) And (P < CX)) Then Exit;
+            End;
+        End
+        Else
+        Begin
+            If (X0 <> X1) And ((X0 - CX) * (X1 - CX) <= 0) Then
+            Begin
+                P := Y0 + (CX - X0) * (Y1 - Y0) / (X1 - X0);
+                If ((Dir = 2) And (P > CY)) Or ((Dir = 3) And (P < CY)) Then Exit;
+            End;
+        End;
+    End;
+    Result := False;
+End;
+
+{ True when CX, CY is inside the body outline: outline in all four directions
+  (AllSides), or on both sides along one axis for outlines that are not closed }
+Function Enclosed(CX, CY : Double; AllSides : Boolean) : Boolean;
+Var
+    AlongX, AlongY : Boolean;
+Begin
+    AlongX := RayHits(CX, CY, 0) And RayHits(CX, CY, 1);
+    AlongY := RayHits(CX, CY, 2) And RayHits(CX, CY, 3);
+    If AllSides Then
+        Result := AlongX And AlongY
+    Else
+        Result := AlongX Or AlongY;
+End;
+
+{ Tries a text centre and keeps it when it lets the text grow more, or nearly
+  as much (within 1%) and it is closer to the outline centre }
+Procedure ConsiderSpot(CX, CY : Double; AllSides : Boolean);
+Var
+    F, D : Double;
+Begin
+    If Not OutlineIsCircle Then
+        If Not Enclosed(CX, CY, AllSides) Then Exit;
+    F := ScaleAt(CX, CY);
+    If F <= 0 Then Exit;
+    D := Sqrt(CX * CX + CY * CY);
+    If F > MaxScale Then MaxScale := F;
+    If (F >= MaxScale * 0.99) And ((BestScale < MaxScale * 0.99) Or (D < BestDist)) Then
+    Begin
+        BestX := CX;
+        BestY := CY;
+        BestScale := F;
+        BestDist := D;
+    End;
+End;
+
+{ Finds where the text goes (BestX, BestY in the outline frame) and how much
+  it can grow there (BestScale). The text stays centred unless something
+  inside the outline would cost it more than 3% of its size; then a grid of
+  spots across the outline is tried and the best one refined }
+Procedure FindTextSpot(Dummy : Integer);
+Var
+    Centred, LimitA, LimitB, StepA, StepB, X0, Y0 : Double;
+    I, J, Pass, Rnd : Integer;
+    AllSides : Boolean;
+Begin
+    If OutlineIsCircle Then
+        Centred := (OutlineRadius - TextPad) / Sqrt(TextHalfA * TextHalfA + TextHalfB * TextHalfB)
+    Else
+        Centred := MinF((OutlineHalfA - TextPad) / TextHalfA, (OutlineHalfB - TextPad) / TextHalfB);
+
+    BestX := 0;
+    BestY := 0;
+    BestDist := 0;
+    BestScale := ScaleAt(0, 0);
+    MaxScale := BestScale;
+    If BestScale >= Centred * CENTRE_KEEP Then Exit;
+
+    If OutlineIsCircle Then
+    Begin
+        LimitA := OutlineRadius;
+        LimitB := OutlineRadius;
+    End
+    Else
+    Begin
+        LimitA := OutlineHalfA;
+        LimitB := OutlineHalfB;
+    End;
+    StepA := 2 * LimitA / SEARCH_GRID;
+    StepB := 2 * LimitB / SEARCH_GRID;
+
+    // Spots inside the outline in all four directions first. Outlines that
+    // are not closed (e.g. two parallel lines) only enclose along one axis
+    AllSides := True;
+    For Pass := 0 To 1 Do
+    Begin
+        If (Pass = 1) And (BestScale > 0) Then Continue;
+        AllSides := (Pass = 0);
+        For I := 0 To SEARCH_GRID - 1 Do
+            For J := 0 To SEARCH_GRID - 1 Do
+                ConsiderSpot(-LimitA + (I + 0.5) * StepA, -LimitB + (J + 0.5) * StepB, AllSides);
+    End;
+
+    For Rnd := 1 To 4 Do
+    Begin
+        StepA := StepA / 2;
+        StepB := StepB / 2;
+        X0 := BestX;
+        Y0 := BestY;
+        For I := -2 To 2 Do
+            For J := -2 To 2 Do
+                ConsiderSpot(X0 + I * StepA, Y0 + J * StepB, AllSides);
+    End;
+
+    // Nothing clears the obstacles: fall back to the centred fit
+    If BestScale <= 0 Then
+    Begin
+        BestX := 0;
+        BestY := 0;
+        BestScale := Centred;
+    End;
+End;
+
+{..............................................................................}
 { Designator placement                                                         }
 {..............................................................................}
 
-{ True for the outline whose longer side is vertical on screen. Square and
-  round outlines get horizontal text }
-Function OutlineIsVertical(Dummy : Integer) : Boolean;
-Var
-    C, S, WorldW, WorldH : Double;
+{ True when the text runs along the outline frame's x axis: the longer side,
+  or either side of a square or round outline }
+Function TextAlongFrameX(Dummy : Integer) : Boolean;
 Begin
-    Result := False;
+    Result := True;
     If OutlineIsCircle Then Exit;
-    C := Abs(Cos(Radians(OutlineAngle)));
-    S := Abs(Sin(Radians(OutlineAngle)));
-    WorldW := OutlineHalfA * C + OutlineHalfB * S;
-    WorldH := OutlineHalfA * S + OutlineHalfB * C;
-    Result := WorldH > WorldW * (1 + SQUARE_TOL);
+    Result := Not (OutlineHalfB > OutlineHalfA * (1 + SQUARE_TOL));
+End;
+
+{ Text rotation that lays the text along the direction Phi (degrees) and
+  reads the agreed way: horizontal text left to right, vertical text with its
+  bottom to the left, slanted text whichever of the two is nearer. Mirrored
+  (bottom side) text is worked out as seen from the bottom of the board,
+  where left and right swap }
+Function TextRotation(Phi : Double; Mirrored : Boolean) : Double;
+Begin
+    If Mirrored Then Phi := 180 - Phi;
+    Phi := NormalizeDeg(Phi);
+    If Phi >= 180 Then Phi := Phi - 180;
+    If (Phi < 0.01) Or (Phi > 179.99) Then
+        Result := 0
+    Else If Phi < 89.99 Then
+        Result := Phi
+    Else
+        Result := Phi + 180;
+    If Mirrored Then Result := NormalizeDeg(360 - Result);
 End;
 
 { Padding in mils: a percentage of the outline's smaller side }
@@ -634,24 +1064,6 @@ Begin
         Result := 2 * OutlineRadius * PadPercent / 100
     Else
         Result := 2 * MinF(OutlineHalfA, OutlineHalfB) * PadPercent / 100;
-End;
-
-{ Scale factor that makes a text box of BoxW x BoxH mils (screen axes) just
-  fit inside the outline less Pad mils on every side }
-Function FitScale(BoxW, BoxH, Pad : Double) : Double;
-Var
-    A, B, C, S : Double;
-Begin
-    If OutlineIsCircle Then
-        Result := (OutlineRadius - Pad) / Sqrt(BoxW * BoxW / 4 + BoxH * BoxH / 4)
-    Else
-    Begin
-        A := OutlineHalfA - Pad;
-        B := OutlineHalfB - Pad;
-        C := Abs(Cos(Radians(OutlineAngle)));
-        S := Abs(Sin(Radians(OutlineAngle)));
-        Result := MinF(A / (BoxW / 2 * C + BoxH / 2 * S), B / (BoxW / 2 * S + BoxH / 2 * C));
-    End;
 End;
 
 { Reads the text's bounding box into TextX1..TextY2, in mils }
@@ -679,15 +1091,21 @@ Begin
     Txt.SetState_XSizeYSize;
 End;
 
-{ Rotates, sizes and centres one designator inside the analysed outline.
+{ Rotates, sizes and places one designator inside the analysed outline.
   Mirrored is True on the bottom assembly layer. MaxHeight is in internal
   units, 0 for no limit }
 Procedure PlaceDesignator(Comp : IPCB_Component; Txt : IPCB_Text; Mirrored : Boolean; PadPercent, MaxHeight : Double);
 Var
-    Pad, Scale, Height : Double;
+    Scale, Height, Phi : Double;
+    AlongX : Boolean;
     Pass : Integer;
 Begin
-    Pad := OutlinePadding(PadPercent);
+    TextPad := OutlinePadding(PadPercent);
+    AlongX := TextAlongFrameX(0);
+    If AlongX Then
+        Phi := OutlineAngle
+    Else
+        Phi := OutlineAngle + 90;
 
     // The component's own designator would snap back to its autoposition
     If Comp.Name <> Nil Then
@@ -703,24 +1121,32 @@ Begin
     // String, not Frame
     Txt.SetState_Multiline(False);
 
-    // Horizontal: bottom of the text faces down. Vertical: bottom faces left,
-    // top faces right. Bottom side text is mirrored and read from the bottom
-    // of the board, where left and right swap
-    If Not OutlineIsVertical(0) Then
-        Txt.Rotation := 0
-    Else If Mirrored Then
-        Txt.Rotation := 90
-    Else
-        Txt.Rotation := 270;
-
-    // The text box grows in proportion to the height, so one measurement gives
-    // the size. The second pass trims any overshoot from rounding
+    // Size the text unrotated, where its box is its own length and height.
+    // The box grows in proportion to the height, so one measurement gives the
+    // size; the second pass trims any overshoot from rounding
+    Txt.Rotation := 0;
     SetTextHeight(Txt, Txt.Size);
     For Pass := 1 To 2 Do
     Begin
         MeasureText(Txt);
-        Scale := FitScale(TextX2 - TextX1, TextY2 - TextY1, Pad);
-        If (Pass = 1) Or (Scale < 1) Then
+        If AlongX Then
+        Begin
+            TextHalfA := (TextX2 - TextX1) / 2;
+            TextHalfB := (TextY2 - TextY1) / 2;
+        End
+        Else
+        Begin
+            TextHalfA := (TextY2 - TextY1) / 2;
+            TextHalfB := (TextX2 - TextX1) / 2;
+        End;
+        If Pass = 1 Then
+        Begin
+            FindTextSpot(0);
+            Scale := BestScale;
+        End
+        Else
+            Scale := ScaleAt(BestX, BestY);
+        If (Pass = 1) Or ((Scale > 0) And (Scale < 1)) Then
         Begin
             Height := Txt.Size * Scale;
             If (MaxHeight > 0) And (Height > MaxHeight) Then
@@ -731,10 +1157,14 @@ Begin
         End;
     End;
 
-    // Centre on the outline
+    Txt.Rotation := TextRotation(Phi, Mirrored);
+    Txt.SetState_XSizeYSize;
+
+    // Move the text's centre to the chosen spot
     MeasureText(Txt);
-    Txt.MoveByXY(Round((OutlineCX - (TextX1 + TextX2) / 2) * 10000),
-                 Round((OutlineCY - (TextY1 + TextY2) / 2) * 10000));
+    ToWorld(BestX, BestY);
+    Txt.MoveByXY(Round((WorldX - (TextX1 + TextX2) / 2) * 10000),
+                 Round((WorldY - (TextY1 + TextY2) / 2) * 10000));
     Txt.GraphicallyInvalidate;
 
     PCBServer.SendMessageToRobots(Txt.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
@@ -797,8 +1227,13 @@ Begin
                 If Prim.ObjectId = eTextObject Then
                 Begin
                     Txt := Prim;
-                    If IsDesignatorText(Txt) And (Not Txt.IsHidden) Then
-                        Texts.Add(Txt);
+                    If Not Txt.IsHidden Then
+                    Begin
+                        If IsDesignatorText(Txt) Then
+                            Texts.Add(Txt)
+                        Else
+                            AddTextObstacle(Txt);
+                    End;
                 End
                 Else
                     AddOutlinePrimitive(Prim);
@@ -820,6 +1255,7 @@ Begin
             Skipped.Add(Comp.Name.Text + ': no outline on ' + Board.LayerName(Layer));
             Continue;
         End;
+        BuildObstacles(0);
 
         For J := 0 To Texts.Count - 1 Do
         Begin

@@ -30,7 +30,7 @@
 - `OutJob_RunAll`: Run all output job containers by reading all output job parameters from the .OutJob file (This is just an ini file)
 
 # Half-Baked
-- `Assembly_Auto_Placer`: Rotates, sizes and centres the designators on the Top and Bottom Assembly layers to fit each component's assembly outline. Text follows the outline's longer side (horizontal reads normally, vertical has the bottom of the text facing left, bottom side as seen from below), is switched from Frame to String, and ignores pin 1 marks outside the body.
+- `Assembly_Auto_Placer`: Rotates, sizes and places the designators on the Top and Bottom Assembly layers to fit each component's assembly outline. Text follows the outline's longer side at the part's angle (horizontal reads normally, vertical has the bottom of the text facing left, bottom side as seen from below), keeps clear of anything drawn inside the outline (cathode bands, notches, keys, pin 1 marks, notes), and is switched from Frame to String.
 - `DbLib`: Started trying to figure out how to read components from a DbLib, got some information, but not components
 - `ExportPCBFabNotes`: Export fab notes to a text file from a given layer.
 - `LayoutDuplicator`: This is integrated in to `altium-mcp` and does a better job there because AI can match the components. To do this programmatically is not as easy as it sounds.
