@@ -8,7 +8,7 @@
 - `FindReplaceText`: Find/Replace text on all or a specific layer.
 - `PowerPinsToNetClass`: Gets all symbol pins that are electrical type `Power` and adds them to a layout net class
 - `Silkscreen_Auto_Placer`: Didn't include because I already have a separate repo for this and I've pushed it to [scripts-libraries Community Scripts](https://github.com/Altium-Designer-addons/scripts-libraries/tree/master/Scripts%20-%20PCB/AutoPlaceSilkscreen)
-- `SolderPasteGrid`: Given a set of restrictions (min grid width, min gap, min %) try to create a grid that fits those specs to the center pad
+- `SolderPasteGrid`: Given a set of restrictions (min grid width, min gap, min %) try to create a grid that fits those specs to the center pad. Can also find the best grid from only a coverage % and a min gap, and shows a preview before creating it
 
 # Schematic
 - `Diff_Polarity_Checker`: Iterates pins on schematic and compares to the net names they are connected to. If it finds a P/N mismatch or similar (PD/DN, etc) it notifies the user
