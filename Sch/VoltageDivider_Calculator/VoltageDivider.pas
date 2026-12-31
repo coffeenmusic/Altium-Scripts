@@ -53,14 +53,6 @@ Begin
 End;
 
 {..............................................................................}
-{ Math helper: log base 10                                                     }
-{..............................................................................}
-Function Log10(X : Double) : Double;
-Begin
-    Result := LnSafe(X) / LnSafe(10);
-End;
-
-{..............................................................................}
 { Math helper: power function                                                  }
 {..............................................................................}
 Function Power(Base, Exponent : Double) : Double;
@@ -69,32 +61,6 @@ Begin
         Result := Exp(Exponent * Ln(Base))
     Else
         Result := 0;
-End;
-
-{..............................................................................}
-{ Math helper: floor function                                                  }
-{..............................................................................}
-Function Floor(X : Double) : Integer;
-Begin
-    Result := Trunc(X);
-    If (X < 0) And (Frac(X) <> 0) Then
-        Result := Result - 1;
-End;
-
-{..............................................................................}
-{ Round a number to N significant figures                                      }
-{..............................................................................}
-Function RoundToSigFigs(Num : Double; SigFigs : Integer) : Double;
-Var
-    D : Integer;
-Begin
-    If Num = 0 Then
-    Begin
-        Result := 0;
-        Exit;
-    End;
-    D := SigFigs - Floor(Log10(Abs(Num))) - 1;
-    Result := Round(Num * Power(10, D)) / Power(10, D);
 End;
 
 {..............................................................................}
@@ -914,12 +880,15 @@ Begin
 End;
 
 {..............................................................................}
-{ Generate standard E-series resistor values                                   }
+{ Generate standard E-series resistor values. E48, E96 and E192 follow the     }
+{ E-series formula. E24 and E12 predate it and differ from it in places (27,   }
+{ not 26; 47, not 46), so they come from a table.                              }
 {..............................................................................}
 Function GenerateStandardValues(ToleranceIndex : Integer; ResMin, ResMax : Double;
                                  IgnoreList : TStringList) : TStringList;
 Var
-    N, SigFigs   : Integer;
+    N, Digits    : Integer;
+    E24          : TStringList;
     Decade       : Double;
     DecadeIdx    : Integer;
     I            : Integer;
@@ -928,33 +897,31 @@ Var
 Begin
     Result := TStringList.Create;
 
-    If ToleranceIndex = 1 Then
-    Begin
-        N := 48;  SigFigs := 3;
-    End
-    Else If ToleranceIndex = 2 Then
-    Begin
-        N := 24;  SigFigs := 2;
-    End
-    Else If ToleranceIndex = 3 Then
-    Begin
-        N := 12;  SigFigs := 2;
-    End
-    Else If ToleranceIndex = 4 Then
-    Begin
-        N := 192; SigFigs := 3;
-    End
-    Else
-    Begin
-        N := 96;  SigFigs := 3;
-    End;
+    If ToleranceIndex = 1 Then       N := 48
+    Else If ToleranceIndex = 2 Then  N := 24
+    Else If ToleranceIndex = 3 Then  N := 12
+    Else If ToleranceIndex = 4 Then  N := 192
+    Else                             N := 96;
+
+    E24 := TStringList.Create;
+    E24.CommaText := '100,110,120,130,150,160,180,200,220,240,270,300,' +
+                     '330,360,390,430,470,510,560,620,680,750,820,910';
 
     For DecadeIdx := 1 To 7 Do
     Begin
-        Decade := Power(10, DecadeIdx);
+        Decade := Round(Power(10, DecadeIdx - 1));
         For I := 0 To N - 1 Do
         Begin
-            ResValue := RoundToSigFigs(Decade * Power(10, I / N), SigFigs);
+            // Digits is the value's three digits, 100 to 999
+            If N <= 24 Then
+                Digits := StrToInt(E24.Strings[I * (24 Div N)])
+            Else
+                Digits := Round(100 * Power(10, I / N));
+            If Digits = 919 Then Digits := 920;     // the one E192 exception
+
+            // Dividing last keeps the value equal to the same number typed as a
+            // limit. The product must stay below 2^31 (whole numbers overflow).
+            ResValue := Digits * Decade / 10;
 
             If ResValue > ResMax Then Break;
             If ResValue < ResMin Then Continue;
@@ -966,6 +933,7 @@ Begin
             End;
         End;
     End;
+    E24.Free;
 End;
 
 {..............................................................................}
