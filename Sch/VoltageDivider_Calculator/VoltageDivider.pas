@@ -3,7 +3,10 @@
 {                                                                              }
 { Reads resistor values from the current schematic project (filtered by        }
 { package size) or generates standard E-series values, then calculates         }
-{ all R1/R2 combinations for a target voltage divider.                         }
+{ all R1/R2 combinations for a target voltage divider. R1 and R2 each choose   }
+{ their own source, so one side can stay on a value already in the design.     }
+{ The RC Filter tab pairs resistors with the schematic's capacitors to get     }
+{ closest to a target rise time.                                               }
 {                                                                              }
 { Entry Points:                                                                }
 {   Run       - Shows settings form, calculates, displays results              }
@@ -21,6 +24,22 @@
 Var
     SettingsFilePath   : String;
     AllParameterNames  : TStringList;
+
+    // Working arrays for the calculations. They live here because a DelphiScript
+    // function with local arrays can lose its return value, which made the
+    // results window fail to open.
+    ArrDeltaVin        : Array[0..10000] Of Double;
+    ArrDeltaVout       : Array[0..10000] Of Double;
+    ArrVin             : Array[0..10000] Of Double;
+    ArrVout            : Array[0..10000] Of Double;
+    ArrR1              : Array[0..10000] Of Double;
+    ArrR1b             : Array[0..10000] Of Double;
+    ArrR2              : Array[0..10000] Of Double;
+    ArrR2b             : Array[0..10000] Of Double;
+    ArrCurrent         : Array[0..10000] Of Double;
+    ArrVoutPct         : Array[0..10000] Of Double;
+    ArrRatio           : Array[0..10000] Of Double;
+    Vals               : Array[0..10000] Of Double;      // Resistor Sum
 
 {..............................................................................}
 { Math helper: natural log                                                     }
@@ -152,6 +171,136 @@ Begin
     Result := StrToFloatDef(S, -1);
     If Result >= 0 Then
         Result := Result * Multiplier;
+End;
+
+{..............................................................................}
+{ Parse a tolerance string and return the percent value.                       }
+{ Handles compound strings like "0.1%, 10ppm/C" by finding the first "%" and   }
+{ extracting the numeric token immediately preceding it.                       }
+{ Returns -1 if input is empty or unparseable.                                 }
+{..............................................................................}
+Function ParseTolerancePercent(S : String) : Double;
+Var
+    PercentPos, StartPos : Integer;
+    NumStr               : String;
+    Ch                   : String;
+Begin
+    Result := -1;
+    S := Trim(S);
+    If S = '' Then Exit;
+
+    PercentPos := Pos('%', S);
+    If PercentPos = 0 Then
+    Begin
+        // No "%" found - try parsing the whole string as a number
+        Result := StrToFloatDef(S, -1);
+        Exit;
+    End;
+
+    // Walk backwards from "%" collecting digits and dots
+    StartPos := PercentPos - 1;
+    While StartPos >= 1 Do
+    Begin
+        Ch := Copy(S, StartPos, 1);
+        If ((Ch >= '0') And (Ch <= '9')) Or (Ch = '.') Then
+            Dec(StartPos)
+        Else
+            Break;
+    End;
+
+    NumStr := Trim(Copy(S, StartPos + 1, PercentPos - StartPos - 1));
+    If NumStr = '' Then Exit;
+    Result := StrToFloatDef(NumStr, -1);
+End;
+
+{..............................................................................}
+{ Parse a number with an SI prefix and unit: "0.1uF", "4n7", "10 us", "0.33F". }
+{ UnitLetter is 'F' or 'S'. Returns -1 if it does not parse, which includes a   }
+{ bare number: without a prefix or unit there is no telling what was meant.    }
+{..............................................................................}
+Function ParseEngValue(S, UnitLetter : String) : Double;
+Var
+    I        : Integer;
+    NumStr   : String;
+    Decimals : String;
+    Ch       : String;
+    Mult     : Double;
+    V        : Double;
+Begin
+    Result := -1;
+    S := UpperCase(Trim(S));
+
+    NumStr := '';
+    I := 1;
+    While (I <= Length(S)) And (Pos(Copy(S, I, 1), '0123456789.') > 0) Do
+    Begin
+        NumStr := NumStr + Copy(S, I, 1);
+        Inc(I);
+    End;
+    While (I <= Length(S)) And (Copy(S, I, 1) = ' ') Do
+        Inc(I);
+
+    Ch := Copy(S, I, 1);
+    If Ch = 'P' Then                              Mult := 0.000000000001
+    Else If Ch = 'N' Then                         Mult := 0.000000001
+    Else If (Ch = 'U') Or (Ch = Chr(181)) Then    Mult := 0.000001      // 181 = micro sign
+    Else If Ch = 'M' Then                         Mult := 0.001
+    Else If Ch = UnitLetter Then                  Mult := 1
+    Else Exit;
+
+    If Ch <> UnitLetter Then
+    Begin
+        // Digits straight after the prefix are decimals: 4u7 = 4.7u
+        Inc(I);
+        Decimals := '';
+        While (I <= Length(S)) And (Pos(Copy(S, I, 1), '0123456789') > 0) Do
+        Begin
+            Decimals := Decimals + Copy(S, I, 1);
+            Inc(I);
+        End;
+        If Decimals <> '' Then NumStr := NumStr + '.' + Decimals;
+
+        // Then only the unit, a separator or the end ("1 min" is not 1 ms)
+        Ch := Copy(S, I, 1);
+        If (Ch <> '') And (Ch <> UnitLetter) And (Ch <> ' ') And (Ch <> ',') Then Exit;
+    End;
+
+    V := StrToFloatDef(NumStr, -1);
+    If V >= 0 Then Result := V * Mult;
+End;
+
+{..............................................................................}
+{ Parse a capacitance to pF, or -1. Capacitors are carried in pF because the   }
+{ value lists keep two decimals.                                               }
+{..............................................................................}
+Function ParseCapacitancePF(S : String) : Double;
+Begin
+    Result := ParseEngValue(S, 'F');
+    If Result >= 0 Then
+        Result := Result * 1000000000000;
+End;
+
+{..............................................................................}
+{ Format a capacitance in pF the way the library does: 470pF, 0.01uF, 10uF     }
+{..............................................................................}
+Function FormatCapacitance(ValuePF : Double) : String;
+Begin
+    If ValuePF >= 10000 Then
+        Result := FormatFloat('0.####', ValuePF / 1000000) + 'uF'
+    Else
+        Result := FormatFloat('0.##', ValuePF) + 'pF';
+End;
+
+{..............................................................................}
+{ Map the Tolerance combo box index to its percent value                       }
+{..............................................................................}
+Function GetToleranceFromIndex(Idx : Integer) : Double;
+Begin
+    If Idx = 1 Then       Result := 2.0
+    Else If Idx = 2 Then  Result := 5.0
+    Else If Idx = 3 Then  Result := 10.0
+    Else If Idx = 4 Then  Result := 0.1
+    Else                  Result := 1.0;
 End;
 
 {..............................................................................}
@@ -337,12 +486,14 @@ Begin
     FormMain.ComboBoxDescParam.Clear;
     FormMain.ComboBoxValueParam.Clear;
     FormMain.ComboBoxPkgParam.Clear;
+    FormMain.ComboBoxTolParam.Clear;
 
     For I := 0 To AllParameterNames.Count - 1 Do
     Begin
         FormMain.ComboBoxDescParam.Items.Add(AllParameterNames.Strings[I]);
         FormMain.ComboBoxValueParam.Items.Add(AllParameterNames.Strings[I]);
         FormMain.ComboBoxPkgParam.Items.Add(AllParameterNames.Strings[I]);
+        FormMain.ComboBoxTolParam.Items.Add(AllParameterNames.Strings[I]);
     End;
 End;
 
@@ -365,23 +516,51 @@ Begin
             IniFile.WriteString('ParamMapping', 'ValueParam', FormMain.ComboBoxValueParam.Text);
         If FormMain.ComboBoxPkgParam.ItemIndex >= 0 Then
             IniFile.WriteString('ParamMapping', 'PkgParam', FormMain.ComboBoxPkgParam.Text);
+        If FormMain.ComboBoxTolParam.ItemIndex >= 0 Then
+            IniFile.WriteString('ParamMapping', 'TolParam', FormMain.ComboBoxTolParam.Text);
 
         // Voltages
         IniFile.WriteString('Voltages', 'Vin', FormMain.EditVin.Text);
         IniFile.WriteString('Voltages', 'Vout', FormMain.EditVout.Text);
+        IniFile.WriteBool('Voltages', 'AtLeastVtop', FormMain.CheckBoxVtopAtLeast.Checked);
 
         // R1
+        IniFile.WriteBool('R1', 'UseSchematic', FormMain.RadioButtonR1Schematic.Checked);
         IniFile.WriteString('R1', 'Min', FormMain.EditR1Min.Text);
         IniFile.WriteString('R1', 'Max', FormMain.EditR1Max.Text);
         IniFile.WriteBool('R1', 'TwoResistors', FormMain.CheckBoxTwoR1.Checked);
 
         // R2
+        IniFile.WriteBool('R2', 'UseSchematic', FormMain.RadioButtonR2Schematic.Checked);
         IniFile.WriteString('R2', 'Min', FormMain.EditR2Min.Text);
         IniFile.WriteString('R2', 'Max', FormMain.EditR2Max.Text);
         IniFile.WriteBool('R2', 'TwoResistors', FormMain.CheckBoxTwoR2.Checked);
 
         // Current
+        IniFile.WriteString('Current', 'MinCurrent_uA', FormMain.EditMinCurrent.Text);
         IniFile.WriteString('Current', 'MaxCurrent', FormMain.EditMaxCurrent.Text);
+
+        // Resistor Sum tab
+        IniFile.WriteString('Sum', 'Target', FormMain.EditSumTarget.Text);
+        IniFile.WriteString('Sum', 'MaxDevPct', FormMain.EditSumMaxDev.Text);
+        If FormMain.CheckBoxSum2.Checked Then IniFile.WriteString('Sum', 'Use2', '1') Else IniFile.WriteString('Sum', 'Use2', '0');
+        If FormMain.CheckBoxSum3.Checked Then IniFile.WriteString('Sum', 'Use3', '1') Else IniFile.WriteString('Sum', 'Use3', '0');
+        If FormMain.CheckBoxSumSeries.Checked Then IniFile.WriteString('Sum', 'Series', '1') Else IniFile.WriteString('Sum', 'Series', '0');
+        If FormMain.CheckBoxSumParallel.Checked Then IniFile.WriteString('Sum', 'Parallel', '1') Else IniFile.WriteString('Sum', 'Parallel', '0');
+
+        // RC Filter tab
+        IniFile.WriteString('RC', 'Target', FormMain.EditRCTarget.Text);
+        IniFile.WriteString('RC', 'LowPct', FormMain.EditRCLowPct.Text);
+        IniFile.WriteString('RC', 'HighPct', FormMain.EditRCHighPct.Text);
+        IniFile.WriteBool('RC', 'UseSchematic', FormMain.RadioButtonRCSchematic.Checked);
+        IniFile.WriteString('RC', 'ResMin', FormMain.EditRCResMin.Text);
+        IniFile.WriteString('RC', 'ResMax', FormMain.EditRCResMax.Text);
+        IniFile.WriteString('RC', 'CapMin', FormMain.EditRCCapMin.Text);
+        IniFile.WriteString('RC', 'CapMax', FormMain.EditRCCapMax.Text);
+        IniFile.WriteString('RC', 'CapTolPct', FormMain.EditRCCapTol.Text);
+        IniFile.WriteString('RC', 'CapPrefix', FormMain.EditRCCapPrefix.Text);
+
+        IniFile.WriteString('UI', 'ActiveTab', IntToStr(FormMain.PageControlMode.ActivePageIndex));
 
         // Packages
         IniFile.WriteBool('Packages', '0201', FormMain.CheckBox0201.Checked);
@@ -419,6 +598,7 @@ Var
     SavedDescParam : String;
     SavedValueParam: String;
     SavedPkgParam  : String;
+    SavedTolParam  : String;
 Begin
     If SettingsFilePath = '' Then Exit;
     If Not FileExists(SettingsFilePath) Then
@@ -427,6 +607,7 @@ Begin
         SelectComboItem(FormMain.ComboBoxDescParam, 'DESCRIPTION');
         SelectComboItem(FormMain.ComboBoxValueParam, 'VALUE');
         SelectComboItem(FormMain.ComboBoxPkgParam, 'PKG_STYLE');
+        SelectComboItem(FormMain.ComboBoxTolParam, 'TOLERANCE');
         Exit;
     End;
 
@@ -437,14 +618,17 @@ Begin
         FormMain.EditDescPrefix.Text := IniFile.ReadString('ParamMapping', 'DescPrefix', 'RES');
         SavedValueParam := IniFile.ReadString('ParamMapping', 'ValueParam', 'VALUE');
         SavedPkgParam := IniFile.ReadString('ParamMapping', 'PkgParam', 'PKG_STYLE');
+        SavedTolParam := IniFile.ReadString('ParamMapping', 'TolParam', 'TOLERANCE');
 
         SelectComboItem(FormMain.ComboBoxDescParam, SavedDescParam);
         SelectComboItem(FormMain.ComboBoxValueParam, SavedValueParam);
         SelectComboItem(FormMain.ComboBoxPkgParam, SavedPkgParam);
+        SelectComboItem(FormMain.ComboBoxTolParam, SavedTolParam);
 
         // Voltages
         FormMain.EditVin.Text  := IniFile.ReadString('Voltages', 'Vin', '12');
         FormMain.EditVout.Text := IniFile.ReadString('Voltages', 'Vout', '3.3');
+        FormMain.CheckBoxVtopAtLeast.Checked := IniFile.ReadBool('Voltages', 'AtLeastVtop', False);
 
         // R1
         FormMain.EditR1Min.Text      := IniFile.ReadString('R1', 'Min', '10');
@@ -457,7 +641,31 @@ Begin
         FormMain.CheckBoxTwoR2.Checked := IniFile.ReadBool('R2', 'TwoResistors', False);
 
         // Current
+        FormMain.EditMinCurrent.Text := IniFile.ReadString('Current', 'MinCurrent_uA', '0');
         FormMain.EditMaxCurrent.Text := IniFile.ReadString('Current', 'MaxCurrent', '5');
+
+        // Resistor Sum tab
+        FormMain.EditSumTarget.Text := IniFile.ReadString('Sum', 'Target', '21.5k');
+        FormMain.EditSumMaxDev.Text := IniFile.ReadString('Sum', 'MaxDevPct', '1');
+        FormMain.CheckBoxSum2.Checked := (IniFile.ReadString('Sum', 'Use2', '1') = '1');
+        FormMain.CheckBoxSum3.Checked := (IniFile.ReadString('Sum', 'Use3', '0') = '1');
+        FormMain.CheckBoxSumSeries.Checked := (IniFile.ReadString('Sum', 'Series', '1') = '1');
+        FormMain.CheckBoxSumParallel.Checked := (IniFile.ReadString('Sum', 'Parallel', '0') = '1');
+
+        // RC Filter tab
+        FormMain.EditRCTarget.Text    := IniFile.ReadString('RC', 'Target', '10us');
+        FormMain.EditRCLowPct.Text    := IniFile.ReadString('RC', 'LowPct', '10');
+        FormMain.EditRCHighPct.Text   := IniFile.ReadString('RC', 'HighPct', '90');
+        FormMain.RadioButtonRCSchematic.Checked := IniFile.ReadBool('RC', 'UseSchematic', True);
+        FormMain.RadioButtonRCStandard.Checked  := Not FormMain.RadioButtonRCSchematic.Checked;
+        FormMain.EditRCResMin.Text    := IniFile.ReadString('RC', 'ResMin', '100');
+        FormMain.EditRCResMax.Text    := IniFile.ReadString('RC', 'ResMax', '100k');
+        FormMain.EditRCCapMin.Text    := IniFile.ReadString('RC', 'CapMin', '10pF');
+        FormMain.EditRCCapMax.Text    := IniFile.ReadString('RC', 'CapMax', '10uF');
+        FormMain.EditRCCapTol.Text    := IniFile.ReadString('RC', 'CapTolPct', '20');
+        FormMain.EditRCCapPrefix.Text := IniFile.ReadString('RC', 'CapPrefix', 'CAP');
+
+        FormMain.PageControlMode.ActivePageIndex := StrToIntDef(IniFile.ReadString('UI', 'ActiveTab', '0'), 0);
 
         // Packages
         FormMain.CheckBox0201.Checked := IniFile.ReadBool('Packages', '0201', False);
@@ -473,6 +681,13 @@ Begin
         // Source
         FormMain.RadioButtonSchematic.Checked := IniFile.ReadBool('Source', 'UseSchematic', True);
         FormMain.RadioButtonStandard.Checked  := Not FormMain.RadioButtonSchematic.Checked;
+
+        // Per-side divider sources; INI files from before they existed fall
+        // back to the shared source so the divider behaves as it did
+        FormMain.RadioButtonR1Schematic.Checked := IniFile.ReadBool('R1', 'UseSchematic', FormMain.RadioButtonSchematic.Checked);
+        FormMain.RadioButtonR1Standard.Checked  := Not FormMain.RadioButtonR1Schematic.Checked;
+        FormMain.RadioButtonR2Schematic.Checked := IniFile.ReadBool('R2', 'UseSchematic', FormMain.RadioButtonSchematic.Checked);
+        FormMain.RadioButtonR2Standard.Checked  := Not FormMain.RadioButtonR2Schematic.Checked;
 
         // Tolerance
         FormMain.ComboBoxTolerance.ItemIndex := IniFile.ReadInteger('Source', 'ToleranceIndex', 0);
@@ -571,8 +786,11 @@ Begin
     Result := False;
     For I := 0 To IgnoreList.Count - 1 Do
     Begin
-        IgnoreVal := StrToFloatDef(IgnoreList.Strings[I], -1);
-        If (IgnoreVal >= 0) And (Abs(Value - IgnoreVal) < 0.01) Then
+        // Parse the same way as component values so "4.7k", "1M", "220R"
+        // all work; plain StrToFloatDef returned -1 for any suffixed entry
+        // and the entry was silently never ignored
+        IgnoreVal := ParseResistanceValue(IgnoreList.Strings[I]);
+        If (IgnoreVal >= 0) And (Abs(Value - IgnoreVal) <= 0.001 * IgnoreVal + 0.01) Then
         Begin
             Result := True;
             Exit;
@@ -581,12 +799,14 @@ Begin
 End;
 
 {..............................................................................}
-{ Collect unique resistor values from all schematic sheets using user-selected }
-{ parameter names for description, value, and package.                         }
+{ Collect unique resistor (ohms) or capacitor (pF) values from all schematic   }
+{ sheets using user-selected parameter names for description, value, and       }
+{ package.                                                                     }
 {..............................................................................}
-Function CollectSchematicResistors(DescParamName, DescPrefix, ValueParamName, PkgParamName : String;
-                                   AllowedPkgs : TStringList; AllowOther : Boolean;
-                                   IgnoreList : TStringList) : TStringList;
+Function CollectSchematicValues(Capacitors : Boolean;
+                                DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName : String;
+                                AllowedPkgs : TStringList; AllowOther : Boolean;
+                                IgnoreList : TStringList; MaxTolPct : Double) : TStringList;
 Var
     I             : Integer;
     Project       : IProject;
@@ -597,6 +817,8 @@ Var
     DescStr       : String;
     ValueStr      : String;
     PkgStr        : String;
+    TolStr        : String;
+    TolPct        : Double;
     ResValue      : Double;
     ResStr        : String;
     Found         : Boolean;
@@ -634,7 +856,7 @@ Begin
                     AComponent := Iterator.FirstSchObject;
                     While AComponent <> Nil Do
                     Begin
-                        // Check if component matches the resistor ID filter
+                        // Check if component matches the ID filter
                         DescStr := UpperCase(GetParameterValue(AComponent, DescParamName));
 
                         If Copy(DescStr, 1, PrefixLen) = UpperPrefix Then
@@ -646,23 +868,37 @@ Begin
                             // Check package filter
                             If PackageMatchesFilter(PkgStr, AllowedPkgs, AllowOther) Then
                             Begin
-                                ResValue := ParseResistanceValue(ValueStr);
+                                // Tolerance filter: empty value passes (lenient for sparse BOMs);
+                                // non-empty value must parse and be <= threshold.
+                                TolStr := Trim(GetParameterValue(AComponent, TolParamName));
+                                TolPct := -1;
+                                If TolStr <> '' Then
+                                    TolPct := ParseTolerancePercent(TolStr);
 
-                                If (ResValue >= 0) And (Not IsInIgnoreList(ResValue, IgnoreList)) Then
+                                If (TolStr = '') Or
+                                   ((TolPct >= 0) And (TolPct <= MaxTolPct)) Then
                                 Begin
-                                    // Add only unique values
-                                    ResStr := FormatFloat('0.##', ResValue);
-                                    Found := False;
-                                    For J := 0 To Result.Count - 1 Do
+                                    If Capacitors Then
+                                        ResValue := ParseCapacitancePF(ValueStr)
+                                    Else
+                                        ResValue := ParseResistanceValue(ValueStr);
+
+                                    If (ResValue >= 0) And (Not IsInIgnoreList(ResValue, IgnoreList)) Then
                                     Begin
-                                        If Result.Strings[J] = ResStr Then
+                                        // Add only unique values
+                                        ResStr := FormatFloat('0.##', ResValue);
+                                        Found := False;
+                                        For J := 0 To Result.Count - 1 Do
                                         Begin
-                                            Found := True;
-                                            Break;
+                                            If Result.Strings[J] = ResStr Then
+                                            Begin
+                                                Found := True;
+                                                Break;
+                                            End;
                                         End;
+                                        If Not Found Then
+                                            Result.Add(ResStr);
                                     End;
-                                    If Not Found Then
-                                        Result.Add(ResStr);
                                 End;
                             End;
                         End;
@@ -704,6 +940,10 @@ Begin
     Begin
         N := 12;  SigFigs := 2;
     End
+    Else If ToleranceIndex = 4 Then
+    Begin
+        N := 192; SigFigs := 3;
+    End
     Else
     Begin
         N := 96;  SigFigs := 3;
@@ -729,13 +969,16 @@ Begin
 End;
 
 {..............................................................................}
-{ Populate the results grid with voltage divider calculations                  }
+{ Populate the results grid with voltage divider calculations. R1 (and R1b)   }
+{ are drawn from R1Values, R2 (and R2b) from R2Values, so each side can use    }
+{ its own source. AtLeastVtop drops results whose Vtop is below the target.    }
+{ Returns False if nothing was found.                                          }
 {..............................................................................}
-Procedure CalculateAndDisplay(ResistorValues : TStringList;
-                               Vin, Vout, R1Min, R1Max, R2Min, R2Max, MaxCurrent : Double;
-                               TwoR1, TwoR2 : Boolean; MaxResults : Integer);
+Function CalculateAndDisplay(R1Values, R2Values : TStringList;
+                              Vin, Vout, R1Min, R1Max, R2Min, R2Max, MinCurrent, MaxCurrent : Double;
+                              TwoR1, TwoR2, AtLeastVtop : Boolean; MaxResults : Integer) : Boolean;
 Var
-    I, J, K, L     : Integer;
+    I, J, K, L, M  : Integer;
     R1, R2         : Double;
     R1b, R2b       : Double;
     Res1, Res2     : Double;
@@ -745,37 +988,26 @@ Var
     DeltaVout      : Double;
     Current        : Double;
     VoutPct        : Double;
-    ResCount       : Integer;
+    R1Count        : Integer;
+    R2Count        : Integer;
     ResultCount    : Integer;
     Grid           : TStringGrid;
-    ColHeaders     : Array[0..10] Of String;
-
-    ArrDeltaVin    : Array[0..10000] Of Double;
-    ArrDeltaVout   : Array[0..10000] Of Double;
-    ArrVin         : Array[0..10000] Of Double;
-    ArrVout        : Array[0..10000] Of Double;
-    ArrR1          : Array[0..10000] Of Double;
-    ArrR1b         : Array[0..10000] Of Double;
-    ArrR2          : Array[0..10000] Of Double;
-    ArrR2b         : Array[0..10000] Of Double;
-    ArrCurrent     : Array[0..10000] Of Double;
-    ArrVoutPct     : Array[0..10000] Of Double;
-    ArrRatio       : Array[0..10000] Of Double;
-
     InsertPos      : Integer;
 Begin
+    Result := False;
     Grid := FormResults.StringGridResults;
-    ResCount := ResistorValues.Count;
+    R1Count := R1Values.Count;
+    R2Count := R2Values.Count;
     ResultCount := 0;
 
     BeginHourGlass;
     Try
-        For I := 0 To ResCount - 1 Do
+        For I := 0 To R1Count - 1 Do
         Begin
-            R1 := StrToFloatDef(ResistorValues.Strings[I], -1);
+            R1 := StrToFloatDef(R1Values.Strings[I], -1);
             If R1 < 0 Then Continue;
 
-            For K := -1 To ResCount - 1 Do
+            For K := -1 To R1Count - 1 Do
             Begin
                 If Not TwoR1 Then
                 Begin
@@ -788,7 +1020,7 @@ Begin
                         R1b := 0
                     Else
                     Begin
-                        R1b := StrToFloatDef(ResistorValues.Strings[K], -1);
+                        R1b := StrToFloatDef(R1Values.Strings[K], -1);
                         If R1b < 0 Then Continue;
                     End;
                 End;
@@ -796,12 +1028,12 @@ Begin
                 Res1 := R1 + R1b;
                 If (Res1 < R1Min) Or (Res1 > R1Max) Then Continue;
 
-                For J := 0 To ResCount - 1 Do
+                For J := 0 To R2Count - 1 Do
                 Begin
-                    R2 := StrToFloatDef(ResistorValues.Strings[J], -1);
+                    R2 := StrToFloatDef(R2Values.Strings[J], -1);
                     If R2 < 0 Then Continue;
 
-                    For L := -1 To ResCount - 1 Do
+                    For L := -1 To R2Count - 1 Do
                     Begin
                         If Not TwoR2 Then
                         Begin
@@ -814,7 +1046,7 @@ Begin
                                 R2b := 0
                             Else
                             Begin
-                                R2b := StrToFloatDef(ResistorValues.Strings[L], -1);
+                                R2b := StrToFloatDef(R2Values.Strings[L], -1);
                                 If R2b < 0 Then Continue;
                             End;
                         End;
@@ -824,12 +1056,14 @@ Begin
                         If (Res1 + Res2) = 0 Then Continue;
 
                         ApproxVin := Vout * ((Res1 + Res2) / Res2);
+                        // Small allowance so an exact ratio isn't lost to rounding
+                        If AtLeastVtop And (ApproxVin < Vin * (1 - 1e-9)) Then Continue;
                         ApproxVout := Vin * (Res2 / (Res1 + Res2));
                         DeltaVin := Abs(ApproxVin - Vin);
                         DeltaVout := Abs(ApproxVout - Vout);
                         Current := Vin / (Res1 + Res2);
 
-                        If Current > MaxCurrent Then Continue;
+                        If (Current > MaxCurrent) Or (Current < MinCurrent) Then Continue;
 
                         If Vout <> 0 Then
                             VoutPct := (DeltaVout / Vout) * 100
@@ -847,21 +1081,22 @@ Begin
                             Else If InsertPos >= MaxResults Then
                                 Continue;
 
+                            // M, not K: K is the R1b loop counter and must survive this
                             If InsertPos < ResultCount - 1 Then
                             Begin
-                                For K := ResultCount - 1 DownTo InsertPos + 1 Do
+                                For M := ResultCount - 1 DownTo InsertPos + 1 Do
                                 Begin
-                                    ArrDeltaVin[K]  := ArrDeltaVin[K - 1];
-                                    ArrDeltaVout[K] := ArrDeltaVout[K - 1];
-                                    ArrVin[K]       := ArrVin[K - 1];
-                                    ArrVout[K]      := ArrVout[K - 1];
-                                    ArrR1[K]        := ArrR1[K - 1];
-                                    ArrR1b[K]       := ArrR1b[K - 1];
-                                    ArrR2[K]        := ArrR2[K - 1];
-                                    ArrR2b[K]       := ArrR2b[K - 1];
-                                    ArrCurrent[K]   := ArrCurrent[K - 1];
-                                    ArrVoutPct[K]   := ArrVoutPct[K - 1];
-                                    ArrRatio[K]     := ArrRatio[K - 1];
+                                    ArrDeltaVin[M]  := ArrDeltaVin[M - 1];
+                                    ArrDeltaVout[M] := ArrDeltaVout[M - 1];
+                                    ArrVin[M]       := ArrVin[M - 1];
+                                    ArrVout[M]      := ArrVout[M - 1];
+                                    ArrR1[M]        := ArrR1[M - 1];
+                                    ArrR1b[M]       := ArrR1b[M - 1];
+                                    ArrR2[M]        := ArrR2[M - 1];
+                                    ArrR2b[M]       := ArrR2b[M - 1];
+                                    ArrCurrent[M]   := ArrCurrent[M - 1];
+                                    ArrVoutPct[M]   := ArrVoutPct[M - 1];
+                                    ArrRatio[M]     := ArrRatio[M - 1];
                                 End;
                             End;
 
@@ -891,27 +1126,24 @@ Begin
     If ResultCount = 0 Then
     Begin
         ShowMessage('No valid voltage divider combinations found.' + #13 +
-                   'Try adjusting the R1/R2 range or current limit.');
+                   'Try adjusting the R1/R2 range, resistor sources or current limit.');
         Exit;
     End;
 
-    ColHeaders[0]  := 'Delta Vtop';
-    ColHeaders[1]  := 'Delta Vdiv';
-    ColHeaders[2]  := 'Vtop (V)';
-    ColHeaders[3]  := 'Vdivider (V)';
-    ColHeaders[4]  := 'Error %';
-    ColHeaders[5]  := 'R1';
-    ColHeaders[6]  := 'R1b';
-    ColHeaders[7]  := 'R2';
-    ColHeaders[8]  := 'R2b';
-    ColHeaders[9]  := 'Current (mA)';
-    ColHeaders[10] := 'R1/R2 Ratio';
-
     Grid.ColCount := 11;
     Grid.RowCount := ResultCount + 1;
-
-    For I := 0 To 10 Do
-        Grid.Cells[I, 0] := ColHeaders[I];
+    // No local array for the headers: see the note on the working arrays
+    Grid.Cells[0, 0]  := 'Delta Vtop';
+    Grid.Cells[1, 0]  := 'Delta Vdiv';
+    Grid.Cells[2, 0]  := 'Vtop (V)';
+    Grid.Cells[3, 0]  := 'Vdivider (V)';
+    Grid.Cells[4, 0]  := 'Error %';
+    Grid.Cells[5, 0]  := 'R1';
+    Grid.Cells[6, 0]  := 'R1b';
+    Grid.Cells[7, 0]  := 'R2';
+    Grid.Cells[8, 0]  := 'R2b';
+    Grid.Cells[9, 0]  := 'Current (mA)';
+    Grid.Cells[10, 0] := 'R1/R2 Ratio';
 
     For I := 0 To ResultCount - 1 Do
     Begin
@@ -943,12 +1175,598 @@ Begin
     FormResults.ComboBoxFilterColumn.Clear;
     FormResults.ComboBoxFilterColumn.Items.Add('All Columns');
     For I := 0 To 10 Do
-        FormResults.ComboBoxFilterColumn.Items.Add(ColHeaders[I]);
+        FormResults.ComboBoxFilterColumn.Items.Add(Grid.Cells[I, 0]);
     FormResults.ComboBoxFilterColumn.ItemIndex := 0;
 
     AllDataRowCount := 0;
     FormResults.EditFilter.Text := '';
     FormResults.LabelCount.Caption := 'Results: ' + IntToStr(ResultCount);
+    FormResults.Caption := 'Voltage Divider Results';
+    Result := True;
+End;
+
+{..............................................................................}
+{ One candidate for the Resistor Sum results, encoded so a plain (lexical)     }
+{ TStringList sort orders by absolute deviation: the key is the deviation      }
+{ zero-padded to a fixed width, followed by the fields.                        }
+{..............................................................................}
+Function SumCandidate(Total, Target, R1, R2, R3 : Double; Parts : Integer; Kind : String) : String;
+Var
+    Dev : Double;
+Begin
+    Dev := Total - Target;
+    Result := FormatFloat('0000000000.000000', Abs(Dev)) + ';' + FloatToStr(Total) + ';' +
+              FloatToStr(Dev) + ';' + FloatToStr(R1) + ';' + FloatToStr(R2) + ';' +
+              FloatToStr(R3) + ';' + IntToStr(Parts) + ';' + Kind;
+End;
+
+{..............................................................................}
+{ Resistance of resistors in parallel (any argument of 0 is "not present")     }
+{..............................................................................}
+Function Parallel3(A, B, C : Double) : Double;
+Var
+    Sum : Double;
+Begin
+    Sum := 0;
+    If A > 0 Then Sum := Sum + 1 / A;
+    If B > 0 Then Sum := Sum + 1 / B;
+    If C > 0 Then Sum := Sum + 1 / C;
+    If Sum > 0 Then Result := 1 / Sum
+    Else Result := 0;
+End;
+
+{..............................................................................}
+{ Resistor Sum tab: every combination of two or three resistors, in series    }
+{ and/or in parallel, whose total is within MaxDevPct of Target, sorted by    }
+{ deviation. The values are sorted ascending and a binary search jumps        }
+{ straight to the part of each loop that can land inside the window (for      }
+{ parallel, the total rises as the larger resistor grows, so the same trick   }
+{ works with the reciprocal), so even E192 triples stay quick.                }
+{ Fills the results grid; returns False if nothing was found.                  }
+{..............................................................................}
+Function CalculateAndDisplaySum(ResistorValues : TStringList; Target, MaxDevPct : Double;
+                                Use2, Use3, UseSeries, UseParallel : Boolean; MaxResults : Integer) : Boolean;
+Var
+    N, I, J, K     : Integer;
+    Lo, Hi, Mid    : Integer;
+    V, Need, Rem   : Double;
+    Limit, Low     : Double;
+    Total          : Double;
+    Cands, Item    : TStringList;
+    ResultCount    : Integer;
+    Grid           : TStringGrid;
+    Dev            : Double;
+Begin
+    Result := False;
+    Grid := FormResults.StringGridResults;
+
+    // Numeric, ascending copy of the values (insertion sort; lists are small)
+    N := 0;
+    For I := 0 To ResistorValues.Count - 1 Do
+    Begin
+        V := StrToFloatDef(ResistorValues.Strings[I], -1);
+        If (V <= 0) Or (N >= 10000) Then Continue;
+        J := N;
+        While (J > 0) And (Vals[J - 1] > V) Do
+        Begin
+            Vals[J] := Vals[J - 1];
+            Dec(J);
+        End;
+        Vals[J] := V;
+        Inc(N);
+    End;
+
+    Limit := Target * (1 + MaxDevPct / 100);
+    Low   := Target * (1 - MaxDevPct / 100);
+    Cands := TStringList.Create;
+
+    BeginHourGlass;
+    Try
+        // ---------------- Series: total = a + b (+ c), rises with each value
+        If UseSeries Then
+        For I := 0 To N - 1 Do
+        Begin
+            If Vals[I] > Limit Then Break;
+
+            If Use2 Then
+            Begin
+                // First J >= I whose value can reach the window with Vals[I]
+                Need := Low - Vals[I];
+                Lo := I; Hi := N;
+                While Lo < Hi Do
+                Begin
+                    Mid := (Lo + Hi) Div 2;
+                    If Vals[Mid] < Need Then Lo := Mid + 1 Else Hi := Mid;
+                End;
+                J := Lo;
+                While J < N Do
+                Begin
+                    Total := Vals[I] + Vals[J];
+                    If Total > Limit Then Break;
+                    If Total >= Low Then Cands.Add(SumCandidate(Total, Target, Vals[I], Vals[J], 0, 2, 'Series'));
+                    Inc(J);
+                End;
+            End;
+
+            If Use3 Then
+            Begin
+                For J := I To N - 1 Do
+                Begin
+                    If Vals[I] + Vals[J] > Limit Then Break;
+                    // First K >= J whose value completes the sum into the window
+                    Need := Low - Vals[I] - Vals[J];
+                    Lo := J; Hi := N;
+                    While Lo < Hi Do
+                    Begin
+                        Mid := (Lo + Hi) Div 2;
+                        If Vals[Mid] < Need Then Lo := Mid + 1 Else Hi := Mid;
+                    End;
+                    K := Lo;
+                    While K < N Do
+                    Begin
+                        Total := Vals[I] + Vals[J] + Vals[K];
+                        If Total > Limit Then Break;
+                        If Total >= Low Then Cands.Add(SumCandidate(Total, Target, Vals[I], Vals[J], Vals[K], 3, 'Series'));
+                        Inc(K);
+                    End;
+                End;
+            End;
+        End;
+
+        // ---------------- Parallel: 1/total = 1/a + 1/b (+ 1/c). With a <= b <= c
+        // the total lies below a and rises as the larger value grows, so each
+        // value must exceed Low and the search jumps to the reciprocal need.
+        If UseParallel Then
+        For I := 0 To N - 1 Do
+        Begin
+            If Vals[I] <= Low Then Continue;      // total is always below Vals[I]
+
+            If Use2 Then
+            Begin
+                // Smallest J >= I that lifts the total to Low: 1/b <= 1/Low - 1/a
+                Rem := 1 / Low - 1 / Vals[I];
+                If Rem > 0 Then
+                Begin
+                    Need := 1 / Rem;
+                    Lo := I; Hi := N;
+                    While Lo < Hi Do
+                    Begin
+                        Mid := (Lo + Hi) Div 2;
+                        If Vals[Mid] < Need Then Lo := Mid + 1 Else Hi := Mid;
+                    End;
+                    J := Lo;
+                    While J < N Do
+                    Begin
+                        Total := Parallel3(Vals[I], Vals[J], 0);
+                        If Total > Limit Then Break;
+                        If Total >= Low Then Cands.Add(SumCandidate(Total, Target, Vals[I], Vals[J], 0, 2, 'Parallel'));
+                        Inc(J);
+                    End;
+                End;
+            End;
+
+            If Use3 Then
+            Begin
+                For J := I To N - 1 Do
+                Begin
+                    // Need 1/c <= 1/Low - 1/a - 1/b; as b grows this only gets easier
+                    Rem := 1 / Low - 1 / Vals[I] - 1 / Vals[J];
+                    If Rem <= 0 Then Continue;
+                    Need := 1 / Rem;
+                    Lo := J; Hi := N;
+                    While Lo < Hi Do
+                    Begin
+                        Mid := (Lo + Hi) Div 2;
+                        If Vals[Mid] < Need Then Lo := Mid + 1 Else Hi := Mid;
+                    End;
+                    K := Lo;
+                    While K < N Do
+                    Begin
+                        Total := Parallel3(Vals[I], Vals[J], Vals[K]);
+                        If Total > Limit Then Break;
+                        If Total >= Low Then Cands.Add(SumCandidate(Total, Target, Vals[I], Vals[J], Vals[K], 3, 'Parallel'));
+                        Inc(K);
+                    End;
+                    // Once a || b alone is already above Limit, larger b cannot help
+                    If Parallel3(Vals[I], Vals[J], 0) > Limit Then Break;
+                End;
+            End;
+        End;
+    Finally
+        EndHourGlass;
+    End;
+
+    If Cands.Count = 0 Then
+    Begin
+        ShowMessage('No combinations found within ' + FloatToStr(MaxDevPct) + '% of ' +
+                    FormatResistance(Target) + '.' + #13 +
+                    'Try a larger deviation, three resistors, parallel as well as series, or a different source.');
+        Cands.Free;
+        Exit;
+    End;
+
+    Cands.Sort;   // by absolute deviation (see SumCandidate)
+    ResultCount := Cands.Count;
+    If ResultCount > MaxResults Then ResultCount := MaxResults;
+
+    Grid.ColCount := 8;
+    Grid.RowCount := ResultCount + 1;
+    // No local array for the headers: see the note on the working arrays
+    Grid.Cells[0, 0] := 'Total';
+    Grid.Cells[1, 0] := 'Deviation (ohms)';
+    Grid.Cells[2, 0] := 'Deviation %';
+    Grid.Cells[3, 0] := 'Type';
+    Grid.Cells[4, 0] := 'R1';
+    Grid.Cells[5, 0] := 'R2';
+    Grid.Cells[6, 0] := 'R3';
+    Grid.Cells[7, 0] := 'Parts';
+
+    Item := TStringList.Create;
+    Item.Delimiter := ';';
+    Item.StrictDelimiter := True;
+    For I := 0 To ResultCount - 1 Do
+    Begin
+        Item.DelimitedText := Cands.Strings[I];
+        Total := StrToFloatDef(Item.Strings[1], 0);
+        Dev   := StrToFloatDef(Item.Strings[2], 0);
+        Grid.Cells[0, I + 1] := FormatFloat('0.###', Total);
+        Grid.Cells[1, I + 1] := FormatFloat('0.###', Dev);
+        If Target <> 0 Then
+            Grid.Cells[2, I + 1] := FormatFloat('0.0000', Dev / Target * 100)
+        Else
+            Grid.Cells[2, I + 1] := '';
+        Grid.Cells[3, I + 1] := Item.Strings[7];
+        Grid.Cells[4, I + 1] := FormatResistance(StrToFloatDef(Item.Strings[3], 0));
+        Grid.Cells[5, I + 1] := FormatResistance(StrToFloatDef(Item.Strings[4], 0));
+        If StrToFloatDef(Item.Strings[5], 0) > 0 Then
+            Grid.Cells[6, I + 1] := FormatResistance(StrToFloatDef(Item.Strings[5], 0))
+        Else
+            Grid.Cells[6, I + 1] := '';
+        Grid.Cells[7, I + 1] := Item.Strings[6];
+    End;
+    Item.Free;
+
+    Grid.ColWidths[0] := 90;
+    Grid.ColWidths[1] := 110;
+    Grid.ColWidths[2] := 85;
+    Grid.ColWidths[3] := 65;
+    Grid.ColWidths[4] := 75;
+    Grid.ColWidths[5] := 75;
+    Grid.ColWidths[6] := 75;
+    Grid.ColWidths[7] := 50;
+
+    FormResults.ComboBoxFilterColumn.Clear;
+    FormResults.ComboBoxFilterColumn.Items.Add('All Columns');
+    For I := 0 To 7 Do
+        FormResults.ComboBoxFilterColumn.Items.Add(Grid.Cells[I, 0]);
+    FormResults.ComboBoxFilterColumn.ItemIndex := 0;
+
+    AllDataRowCount := 0;
+    FormResults.EditFilter.Text := '';
+    FormResults.LabelCount.Caption := 'Results: ' + IntToStr(ResultCount) +
+                                      ' (of ' + IntToStr(Cands.Count) + ' within ' + FloatToStr(MaxDevPct) + '%)';
+    FormResults.Caption := 'Resistor Sum Results - target ' + FormatResistance(Target);
+    Cands.Free;
+    Result := True;
+End;
+
+{..............................................................................}
+{ Resistor Sum tab flow: read the tab's inputs, gather values from the chosen  }
+{ source with the shared filters, search and show the results.                 }
+{ Returns True when the results were closed (done), False to return to the     }
+{ main form (Back, or an input problem).                                       }
+{..............................................................................}
+Function RunSumMode(DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName : String;
+                    MaxTolPct : Double; UseSchematic : Boolean; ToleranceIdx, MaxResults : Integer) : Boolean;
+Var
+    Target, MaxDevPct   : Double;
+    Use2, Use3          : Boolean;
+    UseSeries           : Boolean;
+    UseParallel         : Boolean;
+    IgnoreList          : TStringList;
+    ResistorValues      : TStringList;
+    AllowedPkgs         : TStringList;
+    ModalResult         : Integer;
+Begin
+    Result := False;
+
+    Target := ParseResistanceValue(FormMain.EditSumTarget.Text);
+    If Target <= 0 Then
+    Begin
+        ShowMessage('Enter a valid target resistance, e.g. 21.5k, 4.7M or 330.');
+        Exit;
+    End;
+    MaxDevPct := StrToFloatDef(FormMain.EditSumMaxDev.Text, 1);
+    If MaxDevPct <= 0 Then MaxDevPct := 1;
+
+    Use2 := FormMain.CheckBoxSum2.Checked;
+    Use3 := FormMain.CheckBoxSum3.Checked;
+    UseSeries := FormMain.CheckBoxSumSeries.Checked;
+    UseParallel := FormMain.CheckBoxSumParallel.Checked;
+    If Not (Use2 Or Use3) Then
+    Begin
+        ShowMessage('Select two resistors, three resistors, or both.');
+        Exit;
+    End;
+    If Not (UseSeries Or UseParallel) Then
+    Begin
+        ShowMessage('Select series, parallel, or both.');
+        Exit;
+    End;
+
+    If MaxResults < 1 Then MaxResults := 100;
+    If MaxResults > 10000 Then MaxResults := 10000;
+
+    IgnoreList := ParseIgnoreList(FormMain.EditIgnoreList.Text);
+
+    If UseSchematic Then
+    Begin
+        AllowedPkgs := BuildPackageFilter;
+        ResistorValues := CollectSchematicValues(False,
+            DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName,
+            AllowedPkgs, FormMain.CheckBoxOther.Checked, IgnoreList, MaxTolPct);
+        AllowedPkgs.Free;
+
+        If ResistorValues.Count = 0 Then
+        Begin
+            ShowMessage('No resistors found in schematic.' + #13 +
+                       'Check parameter mapping and package selections.');
+            ResistorValues.Free;
+            IgnoreList.Free;
+            Exit;
+        End;
+    End
+    Else
+    Begin
+        // Series needs values up to the top of the window; parallel needs
+        // values above it (up to about 100x the target is worth having)
+        If UseParallel Then
+            ResistorValues := GenerateStandardValues(ToleranceIdx, 1, Target * 100, IgnoreList)
+        Else
+            ResistorValues := GenerateStandardValues(ToleranceIdx, 1, Target * (1 + MaxDevPct / 100), IgnoreList);
+    End;
+
+    If CalculateAndDisplaySum(ResistorValues, Target, MaxDevPct, Use2, Use3, UseSeries, UseParallel, MaxResults) Then
+    Begin
+        ModalResult := FormResults.ShowModal;
+        If ModalResult <> mrAbort Then Result := True;   // Back returns to the form
+    End;
+
+    ResistorValues.Free;
+    IgnoreList.Free;
+End;
+
+{..............................................................................}
+{ RC Filter tab: every resistor/capacitor pair inside the given ranges, sorted }
+{ by how close its rise time is to Target (seconds). An RC low-pass driven by   }
+{ a step goes from LowPct to HighPct of its final value in                      }
+{   R * C * ln((100 - LowPct) / (100 - HighPct)),  2.197 * RC for 10% to 90%.   }
+{ Fills the results grid; returns False if there were no pairs.                }
+{..............................................................................}
+Function CalculateAndDisplayRC(ResistorValues, CapacitorValues : TStringList;
+                               Target, LowPct, HighPct, RMin, RMax, CMinPF, CMaxPF : Double;
+                               MaxResults : Integer) : Boolean;
+Var
+    I, J         : Integer;
+    R, CapPF     : Double;
+    Tau, Factor  : Double;
+    ErrPct       : Double;
+    UnitName     : String;
+    UnitScale    : Double;
+    Cands, Item  : TStringList;
+    ResultCount  : Integer;
+    Grid         : TStringGrid;
+Begin
+    Result := False;
+    Grid := FormResults.StringGridResults;
+    Factor := Ln((100 - LowPct) / (100 - HighPct));
+
+    // The key is the error zero-padded to a fixed width, so a plain sort
+    // puts the closest pair first (as in SumCandidate)
+    Cands := TStringList.Create;
+    BeginHourGlass;
+    Try
+        For I := 0 To ResistorValues.Count - 1 Do
+        Begin
+            R := StrToFloatDef(ResistorValues.Strings[I], -1);
+            If (R <= 0) Or (R < RMin) Or (R > RMax) Then Continue;
+
+            For J := 0 To CapacitorValues.Count - 1 Do
+            Begin
+                CapPF := StrToFloatDef(CapacitorValues.Strings[J], -1);
+                // The margin keeps a limit typed as 0.1uF from missing 0.1uF by rounding
+                If (CapPF <= 0) Or (CapPF < CMinPF * 0.9999) Or (CapPF > CMaxPF * 1.0001) Then Continue;
+
+                Tau := R * CapPF / 1000000000000;
+                ErrPct := Abs(Tau * Factor - Target) / Target * 100;
+                Cands.Add(FormatFloat('000000000000000.000000', ErrPct) + ';' +
+                          FloatToStr(R) + ';' + FloatToStr(CapPF));
+            End;
+        End;
+        Cands.Sort;
+    Finally
+        EndHourGlass;
+    End;
+
+    If Cands.Count = 0 Then
+    Begin
+        ShowMessage('No resistor and capacitor pairs are inside the R and C limits.' + #13 +
+                    'The source has ' + IntToStr(ResistorValues.Count) + ' resistor and ' +
+                    IntToStr(CapacitorValues.Count) + ' capacitor values. Try wider limits.');
+        Cands.Free;
+        Exit;
+    End;
+
+    ResultCount := Cands.Count;
+    If ResultCount > MaxResults Then ResultCount := MaxResults;
+
+    // Times are shown in one unit, picked from the target, so the column sorts
+    If Target < 0.000001 Then
+    Begin
+        UnitName := 'ns';  UnitScale := 1000000000;
+    End
+    Else If Target < 0.001 Then
+    Begin
+        UnitName := 'us';  UnitScale := 1000000;
+    End
+    Else If Target < 1 Then
+    Begin
+        UnitName := 'ms';  UnitScale := 1000;
+    End
+    Else
+    Begin
+        UnitName := 's';   UnitScale := 1;
+    End;
+
+    Grid.ColCount := 6;
+    Grid.RowCount := ResultCount + 1;
+    // No local array for the headers: see the note on the working arrays
+    Grid.Cells[0, 0] := 'Error %';
+    Grid.Cells[1, 0] := 'Rise time (' + UnitName + ')';
+    Grid.Cells[2, 0] := 'R';
+    Grid.Cells[3, 0] := 'C';
+    Grid.Cells[4, 0] := 'RC (' + UnitName + ')';
+    Grid.Cells[5, 0] := 'Cutoff (Hz)';
+
+    Item := TStringList.Create;
+    Item.Delimiter := ';';
+    Item.StrictDelimiter := True;
+    For I := 0 To ResultCount - 1 Do
+    Begin
+        Item.DelimitedText := Cands.Strings[I];
+        R     := StrToFloatDef(Item.Strings[1], 0);
+        CapPF := StrToFloatDef(Item.Strings[2], 0);
+        Tau   := R * CapPF / 1000000000000;
+        Grid.Cells[0, I + 1] := FormatFloat('0.00', StrToFloatDef(Item.Strings[0], 0));
+        Grid.Cells[1, I + 1] := FormatFloat('0.####', Tau * Factor * UnitScale);
+        Grid.Cells[2, I + 1] := FormatResistance(R);
+        Grid.Cells[3, I + 1] := FormatCapacitance(CapPF);
+        Grid.Cells[4, I + 1] := FormatFloat('0.####', Tau * UnitScale);
+        Grid.Cells[5, I + 1] := FormatFloat('0.###', 1 / (2 * Pi * Tau));
+    End;
+    Item.Free;
+
+    Grid.ColWidths[0] := 80;
+    Grid.ColWidths[1] := 110;
+    Grid.ColWidths[2] := 80;
+    Grid.ColWidths[3] := 80;
+    Grid.ColWidths[4] := 100;
+    Grid.ColWidths[5] := 110;
+
+    FormResults.ComboBoxFilterColumn.Clear;
+    FormResults.ComboBoxFilterColumn.Items.Add('All Columns');
+    For I := 0 To 5 Do
+        FormResults.ComboBoxFilterColumn.Items.Add(Grid.Cells[I, 0]);
+    FormResults.ComboBoxFilterColumn.ItemIndex := 0;
+
+    AllDataRowCount := 0;
+    LastColumnCount := 0;     // the headers change with the unit, so sorting must re-read them
+    FormResults.EditFilter.Text := '';
+    FormResults.LabelCount.Caption := 'Results: ' + IntToStr(ResultCount) + ' of ' + IntToStr(Cands.Count);
+    FormResults.Caption := 'RC Filter Results - target ' + FormMain.EditRCTarget.Text + ', ' +
+                           FloatToStr(LowPct) + '% to ' + FloatToStr(HighPct) + '%';
+    Cands.Free;
+    Result := True;
+End;
+
+{..............................................................................}
+{ RC Filter tab flow: read the tab's inputs, gather capacitors from the        }
+{ schematic and resistors from the chosen source, search and show the results. }
+{ Returns True when the results were closed (done), False to return to the     }
+{ main form (Back, or an input problem).                                       }
+{..............................................................................}
+Function RunRCMode(DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName : String;
+                   MaxTolPct : Double; UseSchematic : Boolean; ToleranceIdx, MaxResults : Integer) : Boolean;
+Var
+    Target            : Double;
+    LowPct, HighPct   : Double;
+    RMin, RMax        : Double;
+    CMinPF, CMaxPF    : Double;
+    CapTolPct         : Double;
+    NoIgnore          : TStringList;
+    IgnoreList        : TStringList;
+    AllowedPkgs       : TStringList;
+    ResistorValues    : TStringList;
+    CapacitorValues   : TStringList;
+    ModalResult       : Integer;
+Begin
+    Result := False;
+
+    Target := ParseEngValue(FormMain.EditRCTarget.Text, 'S');
+    If Target <= 0 Then
+    Begin
+        ShowMessage('Enter a target rise time with its unit, e.g. 200ns, 10us or 1.5ms.');
+        Exit;
+    End;
+
+    LowPct  := StrToFloatDef(FormMain.EditRCLowPct.Text, -1);
+    HighPct := StrToFloatDef(FormMain.EditRCHighPct.Text, -1);
+    If (LowPct < 0) Or (HighPct <= LowPct) Or (HighPct >= 100) Then
+    Begin
+        ShowMessage('The rise time percentages must run upwards from 0 or more to less than 100, e.g. 10 to 90.');
+        Exit;
+    End;
+
+    RMin := ParseResistanceValue(FormMain.EditRCResMin.Text);
+    RMax := ParseResistanceValue(FormMain.EditRCResMax.Text);
+    If (RMin < 0) Or (RMax < RMin) Then
+    Begin
+        ShowMessage('Enter valid resistor limits, e.g. 100 to 100k.');
+        Exit;
+    End;
+
+    CMinPF := ParseCapacitancePF(FormMain.EditRCCapMin.Text);
+    CMaxPF := ParseCapacitancePF(FormMain.EditRCCapMax.Text);
+    If (CMinPF < 0) Or (CMaxPF < CMinPF) Then
+    Begin
+        ShowMessage('Enter valid capacitor limits with their units, e.g. 10pF to 10uF.');
+        Exit;
+    End;
+
+    CapTolPct := StrToFloatDef(FormMain.EditRCCapTol.Text, -1);
+    If CapTolPct <= 0 Then
+    Begin
+        ShowMessage('Enter a valid maximum capacitor tolerance, e.g. 20.');
+        Exit;
+    End;
+
+    If MaxResults < 1 Then MaxResults := 100;
+    If MaxResults > 10000 Then MaxResults := 10000;
+
+    IgnoreList  := ParseIgnoreList(FormMain.EditIgnoreList.Text);
+    NoIgnore    := TStringList.Create;      // the ignore list holds ohms, not capacitances
+    AllowedPkgs := BuildPackageFilter;
+
+    CapacitorValues := CollectSchematicValues(True,
+        DescParamName, FormMain.EditRCCapPrefix.Text, ValueParamName, PkgParamName, TolParamName,
+        AllowedPkgs, FormMain.CheckBoxOther.Checked, NoIgnore, CapTolPct);
+
+    If UseSchematic Then
+        ResistorValues := CollectSchematicValues(False,
+            DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName,
+            AllowedPkgs, FormMain.CheckBoxOther.Checked, IgnoreList, MaxTolPct)
+    Else
+        // The margin keeps a limit that is itself a standard value from being lost to rounding
+        ResistorValues := GenerateStandardValues(ToleranceIdx, RMin * 0.9999, RMax * 1.0001, IgnoreList);
+
+    If CapacitorValues.Count = 0 Then
+        ShowMessage('No capacitors found in schematic.' + #13 +
+                    'Check the capacitor ID and tolerance, parameter mapping and package selections.')
+    Else If ResistorValues.Count = 0 Then
+        ShowMessage('No resistors found.' + #13 +
+                    'Check the tolerance, parameter mapping and package selections.')
+    Else If CalculateAndDisplayRC(ResistorValues, CapacitorValues, Target, LowPct, HighPct,
+                                  RMin, RMax, CMinPF, CMaxPF, MaxResults) Then
+    Begin
+        ModalResult := FormResults.ShowModal;
+        If ModalResult <> mrAbort Then Result := True;   // Back returns to the form
+    End;
+
+    CapacitorValues.Free;
+    ResistorValues.Free;
+    AllowedPkgs.Free;
+    NoIgnore.Free;
+    IgnoreList.Free;
 End;
 
 {..............................................................................}
@@ -959,10 +1777,15 @@ Var
     Vin, Vout           : Double;
     R1Min, R1Max        : Double;
     R2Min, R2Max        : Double;
+    MinCurrent          : Double;
     MaxCurrent          : Double;
     TwoR1, TwoR2       : Boolean;
     MaxResults          : Integer;
-    ResistorValues      : TStringList;
+    SchValues           : TStringList;
+    StdValues           : TStringList;
+    R1Values, R2Values  : TStringList;
+    R1Schematic         : Boolean;
+    R2Schematic         : Boolean;
     AllowedPkgs         : TStringList;
     IgnoreList          : TStringList;
     ModalResult         : Integer;
@@ -975,6 +1798,8 @@ Var
     DescPrefix          : String;
     ValueParamName      : String;
     PkgParamName        : String;
+    TolParamName        : String;
+    MaxTolPct           : Double;
 Begin
     // Check for schematic server
     If SchServer = Nil Then
@@ -1031,7 +1856,40 @@ Begin
             DescPrefix := FormMain.EditDescPrefix.Text;
             ValueParamName := FormMain.ComboBoxValueParam.Text;
             PkgParamName := FormMain.ComboBoxPkgParam.Text;
+            If FormMain.ComboBoxTolParam.ItemIndex >= 0 Then
+                TolParamName := FormMain.ComboBoxTolParam.Text
+            Else
+                TolParamName := '';
+            MaxTolPct := GetToleranceFromIndex(FormMain.ComboBoxTolerance.ItemIndex);
+            MaxResults := StrToIntDef(FormMain.EditMaxResults.Text, 100);
+            UseSchematic := FormMain.RadioButtonSchematic.Checked;
+            ToleranceIdx := FormMain.ComboBoxTolerance.ItemIndex;
 
+            If FormMain.PageControlMode.ActivePageIndex = 1 Then
+            Begin
+                // Resistor Sum tab
+                If RunSumMode(DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName,
+                              MaxTolPct, UseSchematic, ToleranceIdx, MaxResults) Then
+                Begin
+                    If AllParameterNames <> Nil Then AllParameterNames.Free;
+                    AllParameterNames := Nil;
+                    Exit;
+                End;
+            End
+            Else If FormMain.PageControlMode.ActivePageIndex = 2 Then
+            Begin
+                // RC Filter tab
+                If RunRCMode(DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName,
+                             MaxTolPct, FormMain.RadioButtonRCSchematic.Checked, ToleranceIdx, MaxResults) Then
+                Begin
+                    If AllParameterNames <> Nil Then AllParameterNames.Free;
+                    AllParameterNames := Nil;
+                    Exit;
+                End;
+            End
+            Else
+            Begin
+            // Voltage Divider tab
             // Parse numeric input values
             Vin := StrToFloatDef(FormMain.EditVin.Text, 0);
             Vout := StrToFloatDef(FormMain.EditVout.Text, 0);
@@ -1039,7 +1897,8 @@ Begin
             R1Max := StrToFloatDef(FormMain.EditR1Max.Text, 1000000);
             R2Min := StrToFloatDef(FormMain.EditR2Min.Text, 10);
             R2Max := StrToFloatDef(FormMain.EditR2Max.Text, 1000000);
-            MaxCurrent := StrToFloatDef(FormMain.EditMaxCurrent.Text, 5) / 1000;
+            MinCurrent := StrToFloatDef(FormMain.EditMinCurrent.Text, 0) / 1000000;   // entered in uA
+            MaxCurrent := StrToFloatDef(FormMain.EditMaxCurrent.Text, 5) / 1000;      // entered in mA
             TwoR1 := FormMain.CheckBoxTwoR1.Checked;
             TwoR2 := FormMain.CheckBoxTwoR2.Checked;
             MaxResults := StrToIntDef(FormMain.EditMaxResults.Text, 100);
@@ -1060,47 +1919,65 @@ Begin
                 InputValid := False;
             End;
 
+            If InputValid And (MinCurrent > MaxCurrent) Then
+            Begin
+                ShowMessage('Min divider current (uA) must not be greater than max divider current (mA).');
+                InputValid := False;
+            End;
+
             If InputValid Then
             Begin
                 If MaxResults < 1 Then MaxResults := 100;
                 If MaxResults > 10000 Then MaxResults := 10000;
 
                 IgnoreList := ParseIgnoreList(FormMain.EditIgnoreList.Text);
-                ResistorValues := Nil;
+                SchValues := Nil;
+                StdValues := Nil;
                 ResistorsOK := True;
+                R1Schematic := FormMain.RadioButtonR1Schematic.Checked;
+                R2Schematic := FormMain.RadioButtonR2Schematic.Checked;
 
-                If UseSchematic Then
+                // Each side picks its own source; each list is built once at most
+                If R1Schematic Or R2Schematic Then
                 Begin
                     AllowedPkgs := BuildPackageFilter;
-                    ResistorValues := CollectSchematicResistors(
-                        DescParamName, DescPrefix, ValueParamName, PkgParamName,
-                        AllowedPkgs, FormMain.CheckBoxOther.Checked, IgnoreList);
+                    SchValues := CollectSchematicValues(False,
+                        DescParamName, DescPrefix, ValueParamName, PkgParamName, TolParamName,
+                        AllowedPkgs, FormMain.CheckBoxOther.Checked, IgnoreList, MaxTolPct);
                     AllowedPkgs.Free;
 
-                    If ResistorValues.Count = 0 Then
+                    If SchValues.Count = 0 Then
                     Begin
                         ShowMessage('No resistors found in schematic.' + #13 +
                                    'Check parameter mapping and package selections.');
                         ResistorsOK := False;
                     End;
-                End
-                Else
+                End;
+
+                If Not (R1Schematic And R2Schematic) Then
                 Begin
                     ResMin := R1Min;
                     If R2Min < ResMin Then ResMin := R2Min;
                     ResMax := R1Max;
                     If R2Max > ResMax Then ResMax := R2Max;
-                    ResistorValues := GenerateStandardValues(ToleranceIdx, ResMin, ResMax, IgnoreList);
+                    StdValues := GenerateStandardValues(ToleranceIdx, ResMin, ResMax, IgnoreList);
                 End;
+
+                If R1Schematic Then R1Values := SchValues Else R1Values := StdValues;
+                If R2Schematic Then R2Values := SchValues Else R2Values := StdValues;
 
                 If ResistorsOK Then
                 Begin
-                    CalculateAndDisplay(ResistorValues, Vin, Vout, R1Min, R1Max, R2Min, R2Max,
-                                        MaxCurrent, TwoR1, TwoR2, MaxResults);
-                    ModalResult := FormResults.ShowModal;
+                    If CalculateAndDisplay(R1Values, R2Values, Vin, Vout, R1Min, R1Max, R2Min, R2Max,
+                                           MinCurrent, MaxCurrent, TwoR1, TwoR2,
+                                           FormMain.CheckBoxVtopAtLeast.Checked, MaxResults) Then
+                        ModalResult := FormResults.ShowModal
+                    Else
+                        ModalResult := mrAbort;   // nothing found: back to the form
                 End;
 
-                If ResistorValues <> Nil Then ResistorValues.Free;
+                If SchValues <> Nil Then SchValues.Free;
+                If StdValues <> Nil Then StdValues.Free;
                 IgnoreList.Free;
 
                 If ResistorsOK And (ModalResult <> mrAbort) Then
@@ -1110,6 +1987,7 @@ Begin
                     Exit;
                 End;
             End;
+            End; // End of Voltage Divider tab
         End;
     End;
 End;
